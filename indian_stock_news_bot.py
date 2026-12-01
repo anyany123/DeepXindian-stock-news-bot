@@ -815,11 +815,6 @@ def format_watchlist_display(wl_str: str) -> str:
 
 def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     pref = get_subscriber_pref(conn, chat_id)
-    mode_label = (
-        "⚡ Sabhi Alerts Instant (25+)"
-        if pref["instant_mode"] == "all"
-        else f"🛡️ Smart Mode ({pref['min_instant_score']}+ Instant)"
-    )
     cap_label = {
         "all": "All Caps",
         "large": "Only Large Cap",
@@ -830,31 +825,43 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     wl_mode = "Sirf Watchlist Stocks" if pref["watchlist_only"] else "All Market Stocks"
     wl_count = len(parse_watchlist_entries(pref["watchlist"]))
 
+    if pref["instant_mode"] == "all":
+        default_desc = "⚡ <b>Alerts Active:</b> Sabhi Stock News (Score 25+) turant milenge."
+    else:
+        default_desc = (
+            f"✅ <b>Live Alerts Chalu Hain!</b>\n"
+            f"By default aapko <b>{pref['min_instant_score']}+ Impact Score</b> wali sabhi badi stock news & Watchlist updates turant milenge, "
+            f"aur raat <b>8:30 PM</b> par <b>📰 Market Newspaper</b> card aayega (Yes dabane par hi poori summary khulegi)."
+        )
+
     msg = (
-        f"📊 <b>Indian Stock Institutional Tracker</b>\n"
+        f"📊 <b>DeepX Stock News</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"• <b>Mode:</b> {mode_label} • {cap_label}\n"
-        f"• <b>8:30 PM Digest:</b> {dig_label}\n"
-        f"• <b>Active Feed:</b> {wl_mode} ({wl_count} in Watchlist)\n\n"
-        f"💬 <b>Aap seedhe likh kar kuch bhi poochh/set kar sakte hain:</b>\n"
-        f"• <i>\"hdfc ko watchlist me add karo\"</i>\n"
-        f"• <i>\"digest nahi chahiye sirf large cap chahiye\"</i>\n"
-        f"• <i>\"aaj kis company me promoter holding badhi he\"</i>\n"
-        f"• <i>\"reliance price\"</i> ya <i>\"tcs buy karu?\"</i>"
+        f"{default_desc}\n"
+        f"• <b>Filter:</b> {cap_label} • <b>8:30 PM Newspaper:</b> {dig_label}\n"
+        f"• <b>Watchlist:</b> {wl_mode} ({wl_count} stocks)\n\n"
+        f"💬 <b>Seedhe Chat Karke Kuch Bhi Poochhein / Set Karein:</b>\n"
+        f"• <i>\"Reliance ki aaj ki news do\"</i> ya <i>\"TCS price?\"</i>\n"
+        f"• <i>\"HDFC ko watchlist me add karo\"</i>\n"
+        f"• <i>\"aaj kis company me promoter holding badhi he\"</i>"
     )
     keyboard = {
         "inline_keyboard": [
             [
+                {"text": f"🔔 Alerts ON ({pref['min_instant_score']}+ & Watchlist)", "callback_data": "pref:mode_default65"},
+                {"text": "🔍 Search Live Stock News", "callback_data": "menu:stock_search"},
+            ],
+            [
                 {"text": f"⭐ My Watchlist ({wl_count})", "callback_data": "menu:watchlist"},
-                {"text": "📊 Live Market & VIX", "callback_data": "menu:market"},
+                {"text": "📰 Market Newspaper", "callback_data": "menu:digest_card"},
             ],
             [
-                {"text": "📅 Upcoming Big Events", "callback_data": "menu:events"},
-                {"text": "🌙 Digest Card", "callback_data": "menu:digest_card"},
+                {"text": "📅 Big Events", "callback_data": "menu:events"},
+                {"text": "📊 Score Guide (65+)", "callback_data": "menu:score_guide"},
             ],
             [
-                {"text": "⚙️ Alert Settings", "callback_data": "menu:settings"},
-                {"text": "🔄 Reset Default", "callback_data": "pref:reset_ask"},
+                {"text": "📈 Live Market", "callback_data": "menu:market"},
+                {"text": "⚙️ Settings / Reset", "callback_data": "menu:settings"},
             ],
         ]
     }
@@ -932,16 +939,19 @@ def send_digest_summary_card(conn: sqlite3.Connection, chat_id: str | None = Non
     neg_cnt = sum(1 for r in unique_rows if r[2] < 0)
 
     msg = (
-        f"🌙 <b>NIGHTLY STOCK DIGEST ({now_ist.strftime('%d %b %Y')})</b>\n"
+        f"📰 <b>MARKET EXPRESS NEWSPAPER ({now_ist.strftime('%d %b %Y')})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"Aaj ke <b>{total} unique updates</b> ready hain:\n"
+        f"Aaj ki sabhi big deals, promoter holding changes aur badi hil-chal ready hai (<b>{total} updates</b>):\n"
         f"• 🟢 Positive: <b>{pos_cnt}</b> | 🔴 Negative: <b>{neg_cnt}</b>\n"
         f"• 💰 Promoter / FII-DII Deals: <b>{promo}</b>\n"
-        f"• 📊 Mid-Cap (Score 45+): <b>{mid_45}</b>\n\n"
-        f"Tap karke apni pasand ka digest dekhein:"
+        f"• 📊 Mid-Cap (45+): <b>{mid_45}</b>\n\n"
+        f"Kya aap aaj ka poora Stock Newspaper padhna chahte hain?"
     )
     keyboard = {
         "inline_keyboard": [
+            [
+                {"text": f"✅ Yes, Poora Newspaper Bhejo ({total})", "callback_data": "digest:all"},
+            ],
             [
                 {"text": f"📊 Mid-Cap 45+ ({mid_45})", "callback_data": "digest:midcap 45"},
                 {"text": f"💰 Promoter Deals ({promo})", "callback_data": "digest:promoter"},
@@ -949,9 +959,6 @@ def send_digest_summary_card(conn: sqlite3.Connection, chat_id: str | None = Non
             [
                 {"text": f"🟢 All Positive ({pos_cnt})", "callback_data": "digest:positive"},
                 {"text": f"🔴 All Negative ({neg_cnt})", "callback_data": "digest:negative"},
-            ],
-            [
-                {"text": f"📋 Show All ({total})", "callback_data": "digest:all"},
             ],
         ]
     }
@@ -1640,6 +1647,28 @@ def process_natural_user_message(
                 return
 
     if not deduped:
+        if intent.stocks:
+            st = intent.stocks[0]
+            resolved = resolve_indian_stock_via_yahoo(st.official_name) or resolve_indian_stock_via_yahoo(st.symbol)
+            off_name, clean_sym = (resolved[0], resolved[1]) if resolved else (st.official_name, st.symbol.upper())
+            pref = get_subscriber_pref(conn, chat_id)
+            existing = parse_watchlist_entries(pref["watchlist"])
+            if clean_sym not in {s for _n, s in existing}:
+                existing.append((off_name, clean_sym))
+                new_wl = "; ".join(f"{n} ({s})" for n, s in existing)
+                update_subscriber_prefs(conn, chat_id, watchlist=new_wl)
+                wl_msg = (
+                    f"🔍 <b>{html.escape(off_name)} ({html.escape(clean_sym)})</b> ki abhi koi live news ya upcoming event nahi mili.\n\n"
+                    f"⭐ Maine is stock ko aapki <b>Watchlist</b> me add kar diya hai — jaise hi is specific stock ki koi news aayegi, aapko turant message mil jayega!"
+                )
+            else:
+                wl_msg = (
+                    f"🔍 <b>{html.escape(off_name)} ({html.escape(clean_sym)})</b> ki abhi koi live news ya upcoming event nahi mili.\n\n"
+                    f"⭐ Yeh stock aapki <b>Watchlist</b> me pehle se saved hai — news aate hi aapko turant alert mil jayega!"
+                )
+            send_telegram_text(chat_id, wl_msg)
+            return
+
         disclaimer = (
             "\n\n⚠️ <i>Note: Yeh sirf available news par based hai, SEBI-registered financial advice nahi.</i>"
             if intent.intent_type == "buy_sell_query"
@@ -1724,6 +1753,30 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                 send_filtered_digest(conn, chat_id, cb_data.replace("digest:", ""))
             elif cb_data.startswith("pref:"):
                 handle_pref_command(conn, chat_id, cb_data.replace("pref:", ""))
+            elif cb_data == "menu:stock_search":
+                send_telegram_text(
+                    chat_id,
+                    "🔍 <b>Kis Stock ki News Chahiye?</b>\n\n"
+                    "Bas us stock ka naam likh kar bhej dein (jaise: <i>Reliance</i>, <i>Tata Motors</i>, ya <i>Turtlemint</i>).\n"
+                    "• Agar uski latest news hogi to turant poori details + Score aa jayegi.\n"
+                    "• Agar abhi koi live news nahi hogi, to main use aapki <b>Watchlist</b> me add kar dunga taaki aage news aate hi turant alert mil jaye!",
+                )
+            elif cb_data == "menu:score_guide":
+                send_telegram_text(
+                    chat_id,
+                    "📊 <b>DeepX Impact Score (-100 to +100) Kaise Banta Hai?</b>\n"
+                    "━━━━━━━━━━━━━━━━━━\n"
+                    "Hamara proprietary score sirf 2–3 din ke move par nahi, balki <b>3 Institutional Factors</b> par calculate hota hai:\n"
+                    "1. <b>Materiality:</b> Order/Deal ki keemat company ke Market Cap ke muqable kitni badi hai.\n"
+                    "2. <b>Catalyst Quality:</b> Promoter buying, Governance Red Flag, USFDA, ya Binding Order vs. MoU.\n"
+                    "3. <b>Timeframe Scale:</b>\n"
+                    "• 🟢 <b>+75 to +100:</b> 1–2 Days me Tezi (Immediate)\n"
+                    "• 🟢 <b>+50 to +74:</b> 1 Month ke andar Tezi (Short-Term)\n"
+                    "• 🟢 <b>+25 to +49:</b> 1–2 Months me Tezi (Medium-Term)\n"
+                    "• 🟢 <b>+1 to +24:</b> Long-Term Gain (MoU capped at +25)\n"
+                    "• 🔴 <b>-1 to -100:</b> Negative Side (Red Flags: -75 to -100)\n\n"
+                    f"🛡️ <b>Default {DEFAULT_FLASH_SCORE}+ Kyun?</b> Taaki aapka phone spam na ho aur sirf high-conviction moves turant aayein (baaki sab 8:30 PM Digest me).",
+                )
             elif cb_data == "menu:settings":
                 send_settings_menu(conn, chat_id)
             elif cb_data == "menu:market":
@@ -1785,11 +1838,17 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                 continue
             add_subscriber(conn, chat_id, username, first_name)
             send_settings_menu(conn, chat_id)
-        elif text == "/digest":
+        elif text in ("/digest", "/news"):
             if is_blocked_user(conn, chat_id):
                 continue
             add_subscriber(conn, chat_id, username, first_name)
             send_digest_summary_card(conn, chat_id=chat_id)
+        elif text == "/alert" or text == "/alerts":
+            if is_blocked_user(conn, chat_id):
+                continue
+            add_subscriber(conn, chat_id, username, first_name)
+            handle_pref_command(conn, chat_id, "mode_default65")
+            send_main_dashboard(conn, chat_id)
         elif text == "/market":
             send_live_market_snapshot(chat_id)
         elif text == "/events":
