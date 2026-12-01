@@ -1,11 +1,10 @@
 """
-Indian Stock Market Personalised News & Upcoming Events Alert Bot
-=================================================================
-Covers NSE & BSE listed companies via official exchange RSS feeds,
-analyzes positive/negative impact on a -100 to +100 timeframe scale
-using Google Gemini API (batched + rate-limit safe for Free Tier),
-detects upcoming scheduled big events, and sends formatted
-notifications to Telegram.
+Indian Stock Market Personalised Public News & Upcoming Events Bot
+==================================================================
+Public Telegram Bot: Anyone who opens the bot and sends /start is
+automatically subscribed (stored in SQLite + GitHub Actions cache)
+and receives all NSE/BSE news & upcoming event alerts (-100 to +100).
+Users can send /stop anytime to unsubscribe.
 
 Requirements:
     pip install google-genai feedparser requests pydantic
@@ -13,12 +12,12 @@ Requirements:
 Environment Variables:
     GEMINI_API_KEY      - Your Google AI Studio API key
     TELEGRAM_BOT_TOKEN  - Your Telegram Bot token from @BotFather
-    TELEGRAM_CHAT_ID    - Your Telegram chat/channel ID
+    TELEGRAM_CHAT_ID    - Optional owner/admin Chat ID(s) always kept subscribed
 
-Run once (good for cron / GitHub Actions):
+Run once (ideal for GitHub Actions every 15 min):
     python3 indian_stock_news_bot.py --once
 
-Run continuously (polls every 5 minutes):
+Run continuously (instant /start replies on a 24/7 server):
     python3 indian_stock_news_bot.py
 """
 
@@ -45,7 +44,11 @@ from pydantic import BaseModel, Field
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+ADMIN_CHAT_IDS = [
+    cid.strip()
+    for cid in os.getenv("TELEGRAM_CHAT_ID", "").split(",")
+    if cid.strip()
+]
 
 # gemini-3.5-flash-lite has higher Free Tier throughput & fewer 503 errors;
 # automatically falls back to gemini-3.8-flash if needed.
@@ -92,7 +95,6 @@ FEEDS: list[dict[str, str]] = [
     },
 ]
 
-# Routine compliance filings to skip when FILTER_ROUTINE_NOISE=True
 ROUTINE_NOISE_KEYWORDS = (
     "loss of share certificate",
     "duplicate share certificate",
@@ -111,7 +113,6 @@ ROUTINE_NOISE_KEYWORDS = (
     "scrutinizer",
 )
 
-# High-impact keywords that always pass pre-filtering
 HIGH_IMPACT_KEYWORDS = (
     "order",
     "contract",
@@ -235,7 +236,7 @@ def score_to_horizon_label(score: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# SQLite Deduplication Store
+# SQLite Store (Seen News + Public Bot Subscribers)
 # ---------------------------------------------------------------------------
 
 def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
@@ -251,8 +252,78 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS subscribers (
+            chat_id TEXT PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            subscribed_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_state (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+        """
+    )
+    # Ensure owner/admin Chat IDs from env are always subscribed
+    now = int(time.time())
+    for admin_id in ADMIN_CHAT_IDS:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO subscribers (chat_id, username, first_name, subscribed_at)
+            VALUES (?, 'admin', 'Owner', ?)
+            """,
+            (admin_id, now),
+        )
     conn.commit()
     return conn
+
+
+def get_state(conn: sqlite3.Connection, key: str) -> str | None:
+    cur = conn.execute("SELECT value FROM bot_state WHERE key = ?", (key,))
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO bot_state (key, value) VALUES (?, ?)",
+        (key, value),
+    )
+    conn.commit()
+
+
+def add_subscriber(
+    conn: sqlite3.Connection, chat_id: str, username: str, first_name: str
+) -> bool:
+    cur = conn.execute(
+        "SELECT 1 FROM subscribers WHERE chat_id = ?", (chat_id,)
+    )
+    is_new = cur.fetchone() is None
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO subscribers (chat_id, username, first_name, subscribed_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (chat_id, username, first_name, int(time.time())),
+    )
+    conn.commit()
+    return is_new
+
+
+def remove_subscriber(conn: sqlite3.Connection, chat_id: str) -> None:
+    conn.execute("DELETE FROM subscribers WHERE chat_id = ?", (chat_id,))
+    conn.commit()
+
+
+def get_all_subscribers(conn: sqlite3.Connection) -> list[str]:
+    cur = conn.execute("SELECT chat_id FROM subscribers")
+    return [row[0] for row in cur.fetchall()]
 
 
 def make_item_hash(source: str, title: str, link: str) -> str:
@@ -282,6 +353,95 @@ def mark_seen(
         (item_hash, source, title, score, int(time.time())),
     )
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Telegram Public Auto-Subscribe Handler (/start & /stop)
+# ---------------------------------------------------------------------------
+
+def send_telegram_text(chat_id: str, text: str) -> int:
+    """Sends an HTML message to a single chat_id. Returns HTTP status code."""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    resp = requests.post(url, json=payload, timeout=15)
+    return resp.status_code
+
+
+def sync_telegram_subscribers(conn: sqlite3.Connection) -> None:
+    """Polls Telegram getUpdates to register new /start users and /stop removals."""
+    last_offset = get_state(conn, "last_update_id")
+    params: dict[str, int] = {"timeout": 2}
+    if last_offset is not None:
+        params["offset"] = int(last_offset) + 1
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as exc:
+        logger.warning("Failed to sync Telegram subscribers: %s", exc)
+        return
+
+    updates = data.get("result", [])
+    if not updates:
+        return
+
+    max_update_id = int(last_offset) if last_offset is not None else 0
+    for upd in updates:
+        upd_id = upd.get("update_id", 0)
+        if upd_id > max_update_id:
+            max_update_id = upd_id
+
+        msg = upd.get("message") or upd.get("edited_message")
+        if not msg:
+            continue
+
+        chat = msg.get("chat", {})
+        chat_id = str(chat.get("id", "")).strip()
+        if not chat_id:
+            continue
+
+        text = (msg.get("text") or "").strip().lower()
+        username = chat.get("username") or ""
+        first_name = chat.get("first_name") or "User"
+
+        if text.startswith("/stop") or text.startswith("/unsubscribe"):
+            remove_subscriber(conn, chat_id)
+            try:
+                send_telegram_text(
+                    chat_id,
+                    "❌ <b>Unsubscribed!</b> Aapko ab stock news alerts nahi aayenge.\n"
+                    "Dobara shuru karne ke liye kabhi bhi /start bhejein.",
+                )
+            except Exception:
+                pass
+            logger.info("Unsubscribed chat_id %s (%s)", chat_id, username)
+        elif text.startswith("/start") or text.startswith("/subscribe") or text:
+            is_new = add_subscriber(conn, chat_id, username, first_name)
+            if is_new or text.startswith("/start"):
+                try:
+                    send_telegram_text(
+                        chat_id,
+                        "✅ <b>Welcome to Indian Stock News Bot!</b>\n\n"
+                        "Aap successfully subscribe ho chuke hain. Ab aapko NSE & BSE ki sabhi listed companies ki latest news aur upcoming big events ke <b>-100 to +100</b> impact score alerts milte rahenge.\n\n"
+                        "• <b>+75 to +100:</b> 1–2 Days me Tezi\n"
+                        "• <b>+50 to +74:</b> 1 Month ke andar Tezi\n"
+                        "• <b>+25 to +49:</b> 1–2 Months me Tezi\n"
+                        "• <b>+1 to +24:</b> Long Term Gain\n"
+                        "<i>(Aur negative score me iska ulta impact)</i>\n\n"
+                        "Alerts band karne ke liye /stop bhejein.",
+                    )
+                except Exception:
+                    pass
+                logger.info("Subscribed chat_id %s (%s)", chat_id, username)
+
+    set_state(conn, "last_update_id", str(max_update_id))
 
 
 # ---------------------------------------------------------------------------
@@ -408,10 +568,19 @@ def analyze_batch(
 
 
 # ---------------------------------------------------------------------------
-# Telegram Notification Sender
+# Telegram Broadcast Sender
 # ---------------------------------------------------------------------------
 
-def send_telegram_alert(item: dict[str, str], analysis: NewsAnalysis) -> None:
+def broadcast_telegram_alert(
+    conn: sqlite3.Connection,
+    subscribers: list[str],
+    item: dict[str, str],
+    analysis: NewsAnalysis,
+) -> int:
+    """Broadcasts an alert to all active subscribers. Returns sent count."""
+    if not subscribers:
+        return 0
+
     score = analysis.impact_score
     horizon = score_to_horizon_label(score)
 
@@ -447,15 +616,23 @@ def send_telegram_alert(item: dict[str, str], analysis: NewsAnalysis) -> None:
         f"🔗 <a href=\"{html.escape(item['link'])}\">Source: {html.escape(item['source'])}</a>"
     )
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    resp = requests.post(url, json=payload, timeout=15)
-    resp.raise_for_status()
+    sent_count = 0
+    for chat_id in subscribers:
+        try:
+            status = send_telegram_text(chat_id, message)
+            if status == 200:
+                sent_count += 1
+            elif status == 403:
+                # User blocked the bot; clean up subscriber list
+                remove_subscriber(conn, chat_id)
+                logger.info("Removed blocked subscriber %s", chat_id)
+            else:
+                logger.warning(
+                    "Telegram returned HTTP %d for chat_id %s", status, chat_id
+                )
+        except Exception as exc:
+            logger.error("Telegram send failed for chat_id %s: %s", chat_id, exc)
+    return sent_count
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +640,14 @@ def send_telegram_alert(item: dict[str, str], analysis: NewsAnalysis) -> None:
 # ---------------------------------------------------------------------------
 
 def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
+    sync_telegram_subscribers(conn)
+    subscribers = get_all_subscribers(conn)
+    logger.info("Active public subscribers: %d", len(subscribers))
+
+    if not subscribers:
+        logger.info("No active subscribers yet. Waiting for users to /start the bot.")
+        return
+
     logger.info("Starting feed scan across %d official sources...", len(FEEDS))
     pending_items: list[tuple[str, dict[str, str]]] = []
 
@@ -511,29 +696,27 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                 abs(analysis.impact_score) >= MIN_ALERT_ABS_SCORE
                 or analysis.is_upcoming_event
             ):
-                try:
-                    send_telegram_alert(item, analysis)
-                    alerts_sent += 1
+                sent = broadcast_telegram_alert(conn, subscribers, item, analysis)
+                if sent > 0:
+                    alerts_sent += sent
                     logger.info(
-                        "Alert sent: %s | Score: %+d | Event: %s",
+                        "Alert broadcast to %d user(s): %s | Score: %+d | Event: %s",
+                        sent,
                         analysis.company_name,
                         analysis.impact_score,
                         analysis.is_upcoming_event,
                     )
                     time.sleep(1.2)
-                except Exception as exc:
-                    logger.error("Telegram send failed: %s", exc)
 
-        # Gentle pause between batches to respect Free Tier RPM limits
         if i + BATCH_SIZE < len(pending_items):
             time.sleep(5)
 
-    logger.info("Cycle complete. Alerts sent: %d", alerts_sent)
+    logger.info("Cycle complete. Total alert messages sent: %d", alerts_sent)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Indian Stock Market Personalised News & Event Bot"
+        description="Indian Stock Market Public News & Event Bot"
     )
     parser.add_argument(
         "--once",
@@ -547,7 +730,6 @@ def main() -> None:
         for name, val in (
             ("GEMINI_API_KEY", GEMINI_API_KEY),
             ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
-            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
         )
         if not val
     ]
@@ -564,7 +746,7 @@ def main() -> None:
         return
 
     logger.info(
-        "Bot started. Polling every %d seconds (min score: +/-%d).",
+        "Public bot started. Polling every %d seconds (min score: +/-%d).",
         POLL_INTERVAL_SECONDS,
         MIN_ALERT_ABS_SCORE,
     )
