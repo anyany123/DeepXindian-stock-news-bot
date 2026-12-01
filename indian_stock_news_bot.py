@@ -1,10 +1,12 @@
+```python
 """
 Indian Stock Market Personalised News & Upcoming Events Alert Bot
 =================================================================
 Covers NSE & BSE listed companies via official exchange RSS feeds,
 analyzes positive/negative impact on a -100 to +100 timeframe scale
-using Google Gemini API, detects upcoming scheduled big events,
-and sends formatted notifications to Telegram.
+using Google Gemini API (batched + rate-limit safe for Free Tier),
+detects upcoming scheduled big events, and sends formatted
+notifications to Telegram.
 
 Requirements:
     pip install google-genai feedparser requests pydantic
@@ -46,10 +48,15 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# gemini-3.5-flash-lite has higher Free Tier throughput & fewer 503 errors;
+# automatically falls back to gemini-3.8-flash if needed.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.8-flash")
+
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))  # 5 min
 MIN_ALERT_ABS_SCORE = int(os.getenv("MIN_ALERT_ABS_SCORE", "25"))
 FILTER_ROUTINE_NOISE = os.getenv("FILTER_ROUTINE_NOISE", "true").lower() == "true"
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "8"))
 DB_PATH = os.getenv("BOT_DB_PATH", "seen_news.db")
 
 # Official NSE & BSE RSS Feeds covering all listed Indian companies
@@ -87,7 +94,6 @@ FEEDS: list[dict[str, str]] = [
 ]
 
 # Routine compliance filings to skip when FILTER_ROUTINE_NOISE=True
-# (Prevents 1,000+ low-impact daily exchange filings from exhausting API quota)
 ROUTINE_NOISE_KEYWORDS = (
     "loss of share certificate",
     "duplicate share certificate",
@@ -169,6 +175,9 @@ logger = logging.getLogger("indian_stock_news_bot")
 # ---------------------------------------------------------------------------
 
 class NewsAnalysis(BaseModel):
+    item_index: int = Field(
+        description="The exact integer index [0, 1, ...] of the input item."
+    )
     company_name: str = Field(
         description="Listed Indian company name or 'Indian Market / Macro' if market-wide."
     )
@@ -199,6 +208,10 @@ class NewsAnalysis(BaseModel):
     summary_hinglish: str = Field(
         description="Concise 2-line Hinglish explanation of why this news/event matters and why it got this score."
     )
+
+
+class BatchAnalysisResponse(BaseModel):
+    results: list[NewsAnalysis]
 
 
 def score_to_horizon_label(score: int) -> str:
@@ -291,7 +304,6 @@ def should_analyze(title: str, summary: str, feed_kind: str) -> bool:
     if any(kw in combined for kw in HIGH_IMPACT_KEYWORDS):
         return True
 
-    # Skip generic filings that don't match any catalyst keyword
     return False
 
 
@@ -322,18 +334,18 @@ def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# Gemini AI Scoring Engine
+# Gemini AI Batched Scoring Engine (Rate-Limit Safe)
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """
 You are an expert Indian Stock Market (NSE/BSE) equity analyst.
-Analyze the given corporate announcement, financial news, or upcoming scheduled event.
+Analyze each numbered corporate announcement, financial news, or upcoming scheduled event in the batch and return one result per item_index.
 
 Assign an impact_score strictly between -100 and +100 using this exact horizon scale:
-- +75 to +100: Major immediate positive catalyst likely to move the stock in 1–2 days (e.g., blockbuster earnings beat, massive order win relative to market cap, buyback at big premium, USFDA approval, major M&A).
+- +75 to +100: Major immediate positive catalyst likely to move the stock in 1–2 days (e.g., blockbuster earnings beat, massive order win, buyback at big premium, USFDA approval, major M&A).
 - +50 to +74: Strong positive catalyst likely to play out within 1 month (e.g., strong quarterly growth, bonus/split, dividend surprise, big contract win, rating upgrade).
 - +25 to +49: Moderate positive catalyst for 1–2 months (e.g., steady order inflows, capacity expansion, strategic JV/MoU, debt reduction).
-- +1 to +24: Gradual long-term positive (e.g., multi-year capex plan, new R&D/product roadmap, long-term sector tailwind).
+- +1 to +24: Gradual long-term positive (e.g., multi-year capex plan, new R&D/product roadmap).
 - 0: Neutral, routine, or insufficient detail.
 - -1 to -24: Gradual long-term negative (e.g., structural margin pressure, slow demand outlook).
 - -25 to -49: Moderate negative over 1–2 months (e.g., weak guidance, equity dilution concern, credit outlook cut).
@@ -341,36 +353,59 @@ Assign an impact_score strictly between -100 and +100 using this exact horizon s
 - -75 to -100: Severe immediate negative likely to hit the stock in 1–2 days (e.g., fraud/SEBI ban, major default/NCLT, USFDA import alert, huge earnings miss).
 
 For upcoming scheduled events (Board Meetings, Results dates, Buyback/Dividend/Split/Fundraising announcements):
-- Set is_upcoming_event = true, extract event_date if present, and assign an expected positive/negative score based on what is scheduled (e.g., fundraising/QIP can be slightly negative or positive depending on context; dividend/buyback/bonus is generally positive).
+- Set is_upcoming_event = true, extract event_date if present, and assign an expected positive/negative score.
 - Write summary_hinglish in clear, simple Hinglish (2 short sentences max).
 """.strip()
 
 
-def analyze_item(client: genai.Client, item: dict[str, str]) -> NewsAnalysis | None:
-    prompt = (
-        f"Source: {item['source']}\n"
-        f"Category: {item['kind']}\n"
-        f"Published: {item['published']}\n"
-        f"Title: {item['title']}\n"
-        f"Details: {item['summary']}\n"
-    )
-    try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                response_mime_type="application/json",
-                response_schema=NewsAnalysis,
-                temperature=0.2,
-            ),
+def analyze_batch(
+    client: genai.Client, batch: list[dict[str, str]]
+) -> dict[int, NewsAnalysis]:
+    """Analyzes up to BATCH_SIZE items in a single API call with 429/503 retries."""
+    prompt_parts = []
+    for idx, item in enumerate(batch):
+        prompt_parts.append(
+            f"[ITEM {idx}]\n"
+            f"Source: {item['source']} ({item['kind']})\n"
+            f"Published: {item['published']}\n"
+            f"Title: {item['title']}\n"
+            f"Details: {item['summary'][:500]}\n"
         )
-        if not response.text:
-            return None
-        return NewsAnalysis.model_validate_json(response.text)
-    except Exception as exc:
-        logger.error("Gemini analysis failed for '%s': %s", item["title"], exc)
-        return None
+    prompt = "\n".join(prompt_parts)
+
+    models_to_try = [GEMINI_MODEL, FALLBACK_MODEL]
+    for attempt in range(3):
+        model_name = models_to_try[min(attempt, len(models_to_try) - 1)]
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=BatchAnalysisResponse,
+                    temperature=0.2,
+                ),
+            )
+            if not response.text:
+                continue
+            parsed = BatchAnalysisResponse.model_validate_json(response.text)
+            return {res.item_index: res for res in parsed.results}
+        except Exception as exc:
+            err_str = str(exc)
+            if "429" in err_str or "503" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                wait_sec = 20 if "429" in err_str else 8
+                logger.warning(
+                    "Rate/capacity limit on %s (%s). Waiting %ds before retry...",
+                    model_name,
+                    "429" if "429" in err_str else "503",
+                    wait_sec,
+                )
+                time.sleep(wait_sec)
+            else:
+                logger.error("Gemini batch analysis failed on %s: %s", model_name, exc)
+                break
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +465,7 @@ def send_telegram_alert(item: dict[str, str], analysis: NewsAnalysis) -> None:
 
 def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
     logger.info("Starting feed scan across %d official sources...", len(FEEDS))
-    alerts_sent = 0
+    pending_items: list[tuple[str, dict[str, str]]] = []
 
     for feed_cfg in FEEDS:
         entries = fetch_feed_entries(feed_cfg)
@@ -450,7 +485,18 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                 mark_seen(conn, item_hash, item["source"], item["title"], 0)
                 continue
 
-            analysis = analyze_item(client, item)
+            pending_items.append((item_hash, item))
+
+    logger.info("High-signal items to analyze: %d", len(pending_items))
+    alerts_sent = 0
+
+    for i in range(0, len(pending_items), BATCH_SIZE):
+        chunk = pending_items[i : i + BATCH_SIZE]
+        batch_items = [pair[1] for pair in chunk]
+        results = analyze_batch(client, batch_items)
+
+        for idx, (item_hash, item) in enumerate(chunk):
+            analysis = results.get(idx)
             if analysis is None:
                 continue
 
@@ -475,9 +521,13 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                         analysis.impact_score,
                         analysis.is_upcoming_event,
                     )
-                    time.sleep(1.2)  # Stay well within Telegram rate limits
+                    time.sleep(1.2)
                 except Exception as exc:
                     logger.error("Telegram send failed: %s", exc)
+
+        # Gentle pause between batches to respect Free Tier RPM limits
+        if i + BATCH_SIZE < len(pending_items):
+            time.sleep(5)
 
     logger.info("Cycle complete. Alerts sent: %d", alerts_sent)
 
@@ -529,3 +579,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+```
