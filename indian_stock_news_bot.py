@@ -119,25 +119,25 @@ FEEDS: list[dict[str, str]] = [
         "url": "https://rbi.org.in/pressreleases_rss.xml",
         "kind": "policy",
     },
-    # Fast Indian Business & Market Media Feeds
+    # Fast Indian Business & Market Media Feeds (403-free)
     {
-        "name": "Zee Business Companies",
-        "url": "https://www.zeebiz.com/companies.xml",
+        "name": "Moneycontrol Stocks (Live)",
+        "url": "https://news.google.com/rss/search?q=site:moneycontrol.com+stocks+OR+markets+when:1d&hl=en-IN&gl=IN&ceid=IN:en",
         "kind": "news",
     },
     {
-        "name": "Zee Business Latest",
-        "url": "https://www.zeebiz.com/latest.xml",
+        "name": "Zee Business (Live)",
+        "url": "https://news.google.com/rss/search?q=site:zeebiz.com+stock+OR+market+OR+company+when:1d&hl=en-IN&gl=IN&ceid=IN:en",
         "kind": "news",
     },
     {
-        "name": "Moneycontrol Latest",
-        "url": "https://www.moneycontrol.com/rss/latestnews.xml",
+        "name": "CNBC-TV18 Markets (Live)",
+        "url": "https://news.google.com/rss/search?q=site:cnbctv18.com+market+OR+stock+when:1d&hl=en-IN&gl=IN&ceid=IN:en",
         "kind": "news",
     },
     {
-        "name": "Moneycontrol Buzzing Stocks",
-        "url": "https://www.moneycontrol.com/rss/buzzingstocks.xml",
+        "name": "Business Standard Markets",
+        "url": "https://www.business-standard.com/rss/markets-106.rss",
         "kind": "news",
     },
     {
@@ -150,16 +150,16 @@ FEEDS: list[dict[str, str]] = [
         "url": "https://www.livemint.com/rss/markets",
         "kind": "news",
     },
-    # Fast International Market & Macro Feeds
+    # Fast International Market & Macro Feeds (403-free)
     {
-        "name": "CNBC World Markets",
-        "url": "https://www.cnbc.com/id/100727362/device/rss/rss.html",
+        "name": "Global Markets & Fed (CNBC/Reuters)",
+        "url": "https://news.google.com/rss/search?q=(Fed+OR+tariff+OR+OPEC+OR+crude+OR+USFDA+OR+MSCI)+stock+market+when:1d&hl=en-IN&gl=IN&ceid=IN:en",
         "kind": "policy",
     },
     {
-        "name": "CNBC Global Finance",
-        "url": "https://www.cnbc.com/id/10000664/device/rss/rss.html",
-        "kind": "policy",
+        "name": "CNBC Awaaz / Hindi Market",
+        "url": "https://news.google.com/rss/search?q=site:hindi.moneycontrol.com+OR+site:zeebiz.com/hindi+share+market+when:1d&hl=hi&gl=IN&ceid=IN:hi",
+        "kind": "news",
     },
 ]
 
@@ -1796,8 +1796,8 @@ def maybe_send_scheduled_briefings(
 # ---------------------------------------------------------------------------
 
 def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
-    sync_telegram_subscribers(conn)
-    subs = get_all_subscriber_prefs(conn)
+    with DB_LOCK:
+        subs = get_all_subscriber_prefs(conn)
     logger.info("Active public subscribers: %d", len(subs))
 
     if not subs:
@@ -1956,6 +1956,7 @@ def main() -> None:
     conn = init_db(DB_PATH)
 
     if args.once:
+        sync_telegram_subscribers(conn)
         run_cycle(client, conn)
         return
 
@@ -1975,8 +1976,7 @@ def main() -> None:
     logger.info("Institutional Stock Bot started in 24/7 instant mode.")
     while True:
         try:
-            with DB_LOCK:
-                run_cycle(client, conn)
+            run_cycle(client, conn)
         except Exception as exc:
             logger.exception("Unexpected error in polling cycle: %s", exc)
         time.sleep(POLL_INTERVAL_SECONDS)
