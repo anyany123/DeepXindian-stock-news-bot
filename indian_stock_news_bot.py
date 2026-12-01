@@ -26,6 +26,7 @@ Requirements:
 from __future__ import annotations
 
 import argparse
+import calendar
 import hashlib
 import html
 import logging
@@ -526,6 +527,8 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         conn.execute("ALTER TABLE digest_queue ADD COLUMN category TEXT DEFAULT 'Corporate Action / Other'")
     if "headline_title" not in existing_digest_cols:
         conn.execute("ALTER TABLE digest_queue ADD COLUMN headline_title TEXT DEFAULT ''")
+    if "published_ist" not in existing_digest_cols:
+        conn.execute("ALTER TABLE digest_queue ADD COLUMN published_ist TEXT DEFAULT ''")
 
     conn.execute(
         """
@@ -565,6 +568,14 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
 
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS blocked_users (
+            chat_id TEXT PRIMARY KEY,
+            blocked_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS bot_state (
             key TEXT PRIMARY KEY,
             value TEXT
@@ -598,9 +609,38 @@ def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.commit()
 
 
+def is_blocked_user(conn: sqlite3.Connection, chat_id: str) -> bool:
+    cur = conn.execute("SELECT 1 FROM blocked_users WHERE chat_id = ?", (chat_id,))
+    return cur.fetchone() is not None
+
+
+def block_and_remove_user(conn: sqlite3.Connection, target: str) -> str | None:
+    """Removes and blocks a subscriber by chat_id or @username. Returns removed chat_id or None."""
+    t = target.strip().lstrip("@").lower()
+    cur = conn.execute("SELECT chat_id, username, first_name FROM subscribers")
+    matched_id = None
+    for cid, uname, fname in cur.fetchall():
+        if cid == target.strip() or (uname and uname.lower() == t) or (fname and fname.lower() == t):
+            matched_id = cid
+            break
+    if not matched_id and target.strip().lstrip("-").isdigit():
+        matched_id = target.strip()
+    if not matched_id:
+        return None
+    conn.execute("DELETE FROM subscribers WHERE chat_id = ?", (matched_id,))
+    conn.execute(
+        "INSERT OR REPLACE INTO blocked_users (chat_id, blocked_at) VALUES (?, ?)",
+        (matched_id, int(time.time())),
+    )
+    conn.commit()
+    return matched_id
+
+
 def add_subscriber(
     conn: sqlite3.Connection, chat_id: str, username: str, first_name: str
 ) -> bool:
+    if is_blocked_user(conn, chat_id):
+        return False
     cur = conn.execute(
         "SELECT 1 FROM subscribers WHERE chat_id = ?", (chat_id,)
     )
@@ -907,7 +947,7 @@ def query_digest_rows(
     cutoff = int(time.time()) - (36 * 3600)
     cur = conn.execute(
         """
-        SELECT company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title
+        SELECT company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist
         FROM digest_queue
         WHERE created_at >= ?
         ORDER BY ABS(score) DESC
@@ -947,7 +987,7 @@ def query_digest_rows(
 
     filtered = []
     for row in rows:
-        _name, _ticker, mcap, cat, score, _etype, _summ, _link, _ht = row
+        _name, _ticker, mcap, cat, score, _etype, _summ, _link, _ht, _pub = row
         if abs(score) < min_abs:
             continue
         if cap_filter:
@@ -993,13 +1033,14 @@ def send_filtered_digest(
     lines: list[str] = []
     current_len = len(header)
 
-    for name, ticker, mcap, _cat, score, etype, summ, link, htitle in rows:
+    for name, ticker, mcap, _cat, score, etype, summ, link, htitle, pub_ist in rows:
         dot = "🟢" if score > 0 else "🔴"
         title_show = htitle or etype
+        time_tag = f" • 🕒 {html.escape(pub_ist)}" if pub_ist else ""
         entry = (
             f"{dot} <b>{html.escape(title_show)}</b> — "
             f"<a href=\"{html.escape(link)}\"><b>{html.escape(name)}</b></a> "
-            f"({html.escape(ticker)} • {html.escape(mcap)} • <b>{score:+d}</b>)\n"
+            f"({html.escape(ticker)} • {html.escape(mcap)} • <b>{score:+d}</b>{time_tag})\n"
             f"   <i>{html.escape(summ)}</i>"
         )
         if current_len + len(entry) + 4 > 3900:
@@ -1075,6 +1116,8 @@ def sync_telegram_subscribers(conn: sqlite3.Connection) -> None:
             except Exception:
                 pass
         elif text.startswith("/start") or text.startswith("/subscribe"):
+            if is_blocked_user(conn, chat_id):
+                continue
             add_subscriber(conn, chat_id, username, first_name)
             try:
                 send_telegram_text(
@@ -1089,9 +1132,48 @@ def sync_telegram_subscribers(conn: sqlite3.Connection) -> None:
             except Exception:
                 pass
         elif text.startswith("/settings") or text.startswith("/prefs"):
-            add_subscriber(conn, chat_id, username, first_name)
-            send_settings_menu(conn, chat_id)
+            if not is_blocked_user(conn, chat_id):
+                add_subscriber(conn, chat_id, username, first_name)
+                send_settings_menu(conn, chat_id)
+        elif text == "/users" and chat_id in ADMIN_CHAT_IDS:
+            rows = conn.execute(
+                "SELECT chat_id, username, first_name FROM subscribers"
+            ).fetchall()
+            if not rows:
+                send_telegram_text(chat_id, "Abhi koi subscriber nahi hai.")
+            else:
+                lines = [
+                    f"• <b>{html.escape(r[2] or 'User')}</b> (@{html.escape(r[1] or 'no_username')}) — <code>{r[0]}</code>"
+                    + (" 👑" if r[0] in ADMIN_CHAT_IDS else "")
+                    for r in rows
+                ]
+                send_telegram_text(
+                    chat_id,
+                    f"👥 <b>Active Subscribers ({len(rows)}):</b>\n\n"
+                    + "\n".join(lines)
+                    + "\n\nKisi ko hatane ke liye bhejein:\n<code>/remove CHAT_ID</code> (ya <code>/remove @username</code>)",
+                )
+        elif (text.startswith("/remove ") or text.startswith("/kick ")) and chat_id in ADMIN_CHAT_IDS:
+            target = raw_text.split(None, 1)[1]
+            removed_id = block_and_remove_user(conn, target)
+            if removed_id:
+                send_telegram_text(
+                    chat_id,
+                    f"🚫 <b>Removed & Blocked!</b> User <code>{html.escape(removed_id)}</code> ko bot se hata diya gaya hai.",
+                )
+            else:
+                send_telegram_text(
+                    chat_id,
+                    "⚠️ User nahi mila. Pehle <code>/users</code> bhejkar sahi ID ya username dekhein.",
+                )
+        elif text.startswith("/unblock ") and chat_id in ADMIN_CHAT_IDS:
+            target = raw_text.split(None, 1)[1].strip()
+            conn.execute("DELETE FROM blocked_users WHERE chat_id = ?", (target,))
+            conn.commit()
+            send_telegram_text(chat_id, f"✅ User <code>{html.escape(target)}</code> ko unblock kar diya gaya hai.")
         elif raw_text:
+            if is_blocked_user(conn, chat_id):
+                continue
             add_subscriber(conn, chat_id, username, first_name)
             if not handle_pref_command(conn, chat_id, raw_text):
                 send_filtered_digest(conn, chat_id, raw_text)
@@ -1120,6 +1202,20 @@ def should_analyze(title: str, summary: str, feed_kind: str) -> bool:
     return any(kw in combined for kw in HIGH_IMPACT_KEYWORDS)
 
 
+def format_published_ist(entry: dict) -> str:
+    """Converts RSS/Atom published timestamp to readable IST date & time."""
+    tm = entry.get("published_parsed") or entry.get("updated_parsed")
+    if tm:
+        try:
+            utc_ts = calendar.timegm(tm)
+            dt_ist = datetime.fromtimestamp(utc_ts, tz=timezone.utc).astimezone(IST)
+            return dt_ist.strftime("%d %b %Y, %I:%M %p IST")
+        except Exception:
+            pass
+    raw = (entry.get("published") or entry.get("updated") or "").strip()
+    return raw if raw else "Time not specified"
+
+
 def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
     try:
         resp = requests.get(
@@ -1129,6 +1225,7 @@ def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
         parsed = feedparser.parse(resp.content)
         items: list[dict[str, str]] = []
         for entry in parsed.entries[:20]:
+            pub_ist = format_published_ist(entry)
             items.append(
                 {
                     "source": feed_cfg["name"],
@@ -1136,7 +1233,7 @@ def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
                     "title": entry.get("title", "").strip(),
                     "summary": entry.get("summary", "").strip(),
                     "link": entry.get("link", feed_cfg["url"]).strip(),
-                    "published": entry.get("published", "").strip(),
+                    "published": pub_ist,
                 }
             )
         return items
@@ -1386,6 +1483,7 @@ def format_flash_alert(item: dict[str, str], analysis: NewsAnalysis) -> str:
         return (
             f"{dot} <b>Sector Impact: {html.escape(analysis.affected_sectors)} — {html.escape(analysis.headline_title)}</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
+            f"🕒 <b>News Time:</b> {html.escape(item['published'])}\n"
             f"🏢 <b>Impact on Companies:</b> {html.escape(companies_list)}\n"
             f"📊 <b>Score:</b> {score_text}\n"
             f"⏱ <b>Timeframe:</b> {html.escape(horizon)}\n\n"
@@ -1405,6 +1503,7 @@ def format_flash_alert(item: dict[str, str], analysis: NewsAnalysis) -> str:
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏢 <b>{html.escape(analysis.company_name)}</b> "
         f"({html.escape(analysis.ticker_or_code)} • {html.escape(analysis.market_cap)})\n"
+        f"🕒 <b>News Time:</b> {html.escape(item['published'])}\n"
         f"📊 <b>Score:</b> {score_text}\n"
         f"⏱ <b>Timeframe:</b> {html.escape(horizon)}\n"
         f"🏷 <b>Category:</b> {html.escape(analysis.category)}"
@@ -1416,7 +1515,8 @@ def format_flash_alert(item: dict[str, str], analysis: NewsAnalysis) -> str:
 
 def should_send_instant_to_user(sub: dict, analysis: NewsAnalysis) -> bool:
     abs_score = abs(analysis.impact_score)
-    if abs_score < DIGEST_MIN_ABS_SCORE and not analysis.is_upcoming_event and not analysis.is_red_flag:
+    # Never send low-impact noise (2, 5, 10) unless it is a genuine Governance Red Flag
+    if abs_score < DIGEST_MIN_ABS_SCORE and not analysis.is_red_flag:
         return False
 
     cap_pref = sub["instant_cap"]
@@ -1429,14 +1529,14 @@ def should_send_instant_to_user(sub: dict, analysis: NewsAnalysis) -> bool:
             return False
 
     if sub["instant_mode"] == "all":
-        return True
+        return abs_score >= DIGEST_MIN_ABS_SCORE or analysis.is_red_flag
 
     min_score = sub["min_instant_score"]
     return (
         abs_score >= min_score
-        or analysis.is_red_flag
-        or analysis.is_upcoming_event
-        or (analysis.is_sector_wide and abs_score >= min(50, min_score))
+        or (analysis.is_red_flag and abs_score >= 50)
+        or (analysis.is_upcoming_event and abs_score >= 50)
+        or (analysis.is_sector_wide and abs_score >= min(55, min_score))
         or (analysis.category == "Promoter / FII-DII" and abs_score >= min(55, min_score))
     )
 
@@ -1644,8 +1744,8 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                 conn.execute(
                     """
                     INSERT INTO digest_queue
-                    (company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         analysis.company_name,
@@ -1657,6 +1757,7 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                         analysis.summary_hinglish,
                         item["link"],
                         analysis.headline_title,
+                        item["published"],
                         int(time.time()),
                     ),
                 )
