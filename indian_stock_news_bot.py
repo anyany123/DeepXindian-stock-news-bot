@@ -552,7 +552,9 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             subscribed_at INTEGER,
             instant_mode TEXT DEFAULT 'smart',
             min_instant_score INTEGER DEFAULT 65,
-            instant_cap TEXT DEFAULT 'all'
+            instant_cap TEXT DEFAULT 'all',
+            watchlist TEXT DEFAULT '',
+            watchlist_only INTEGER DEFAULT 0
         )
         """
     )
@@ -565,6 +567,10 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         conn.execute("ALTER TABLE subscribers ADD COLUMN min_instant_score INTEGER DEFAULT 65")
     if "instant_cap" not in existing_sub_cols:
         conn.execute("ALTER TABLE subscribers ADD COLUMN instant_cap TEXT DEFAULT 'all'")
+    if "watchlist" not in existing_sub_cols:
+        conn.execute("ALTER TABLE subscribers ADD COLUMN watchlist TEXT DEFAULT ''")
+    if "watchlist_only" not in existing_sub_cols:
+        conn.execute("ALTER TABLE subscribers ADD COLUMN watchlist_only INTEGER DEFAULT 0")
 
     conn.execute(
         """
@@ -663,6 +669,8 @@ def update_subscriber_prefs(
     instant_mode: str | None = None,
     min_instant_score: int | None = None,
     instant_cap: str | None = None,
+    watchlist: str | None = None,
+    watchlist_only: int | None = None,
 ) -> None:
     if instant_mode is not None:
         conn.execute(
@@ -679,6 +687,16 @@ def update_subscriber_prefs(
             "UPDATE subscribers SET instant_cap = ? WHERE chat_id = ?",
             (instant_cap, chat_id),
         )
+    if watchlist is not None:
+        conn.execute(
+            "UPDATE subscribers SET watchlist = ? WHERE chat_id = ?",
+            (watchlist, chat_id),
+        )
+    if watchlist_only is not None:
+        conn.execute(
+            "UPDATE subscribers SET watchlist_only = ? WHERE chat_id = ?",
+            (watchlist_only, chat_id),
+        )
     conn.commit()
 
 
@@ -689,7 +707,7 @@ def remove_subscriber(conn: sqlite3.Connection, chat_id: str) -> None:
 
 def get_all_subscriber_prefs(conn: sqlite3.Connection) -> list[dict]:
     cur = conn.execute(
-        "SELECT chat_id, instant_mode, min_instant_score, instant_cap FROM subscribers"
+        "SELECT chat_id, instant_mode, min_instant_score, instant_cap, watchlist, watchlist_only FROM subscribers"
     )
     return [
         {
@@ -697,6 +715,8 @@ def get_all_subscriber_prefs(conn: sqlite3.Connection) -> list[dict]:
             "instant_mode": row[1] or "smart",
             "min_instant_score": row[2] if row[2] is not None else DEFAULT_FLASH_SCORE,
             "instant_cap": row[3] or "all",
+            "watchlist": row[4] or "",
+            "watchlist_only": int(row[5] or 0),
         }
         for row in cur.fetchall()
     ]
@@ -704,16 +724,24 @@ def get_all_subscriber_prefs(conn: sqlite3.Connection) -> list[dict]:
 
 def get_subscriber_pref(conn: sqlite3.Connection, chat_id: str) -> dict:
     cur = conn.execute(
-        "SELECT instant_mode, min_instant_score, instant_cap FROM subscribers WHERE chat_id = ?",
+        "SELECT instant_mode, min_instant_score, instant_cap, watchlist, watchlist_only FROM subscribers WHERE chat_id = ?",
         (chat_id,),
     )
     row = cur.fetchone()
     if not row:
-        return {"instant_mode": "smart", "min_instant_score": DEFAULT_FLASH_SCORE, "instant_cap": "all"}
+        return {
+            "instant_mode": "smart",
+            "min_instant_score": DEFAULT_FLASH_SCORE,
+            "instant_cap": "all",
+            "watchlist": "",
+            "watchlist_only": 0,
+        }
     return {
         "instant_mode": row[0] or "smart",
         "min_instant_score": row[1] if row[1] is not None else DEFAULT_FLASH_SCORE,
         "instant_cap": row[2] or "all",
+        "watchlist": row[3] or "",
+        "watchlist_only": int(row[4] or 0),
     }
 
 
@@ -834,27 +862,35 @@ def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
         "mid": "Sirf Mid Cap",
         "small": "Sirf Small / Micro Cap",
     }.get(pref["instant_cap"], pref["instant_cap"])
+    wl = pref["watchlist"] or "Koi stock nahi"
+    wl_mode = "Sirf Watchlist Stocks" if pref["watchlist_only"] else "All Market Stocks"
 
     msg = (
-        f"⚙️ <b>Aapki Instant Alert Settings</b>\n"
+        f"⚙️ <b>Aapki Personal Alert Settings</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Mode:</b> {mode_label}\n"
-        f"• <b>Instant Score Threshold:</b> {pref['min_instant_score']}+\n"
-        f"• <b>Market Cap Filter:</b> {cap_label}\n\n"
-        f"Neeche tap karke instant preference badlein (ya likh kar bhejein, jaise: <i>\"55 se up instant\"</i> ya <i>\"only large cap instant\"</i>):"
+        f"• <b>Market Cap Filter:</b> {cap_label}\n"
+        f"• <b>Watchlist ({wl_mode}):</b> <code>{html.escape(wl)}</code>\n\n"
+        f"Button tap karein ya seedhe likh kar bhejein:\n"
+        f"• Score/Cap: <i>\"55 se up instant\"</i> ya <i>\"only large cap instant\"</i>\n"
+        f"• Watchlist: <i>\"watch: RELIANCE, TCS, TATASTEEL\"</i>"
     )
     keyboard = {
         "inline_keyboard": [
             [
-                {"text": "⚡ Sabhi Alerts Instant", "callback_data": "pref:mode_all"},
+                {"text": "⚡ Sabhi Instant (25+)", "callback_data": "pref:mode_all"},
                 {"text": "🛡️ Default (65+ Instant)", "callback_data": "pref:mode_default65"},
             ],
             [
-                {"text": "🏢 Only Large Cap Instant", "callback_data": "pref:cap_large"},
-                {"text": "📊 Only Mid Cap Instant", "callback_data": "pref:cap_mid"},
+                {"text": "🏢 Only Large Cap", "callback_data": "pref:cap_large"},
+                {"text": "📊 Only Mid Cap", "callback_data": "pref:cap_mid"},
             ],
             [
                 {"text": "🎯 Score 55+ Instant", "callback_data": "pref:score_55"},
+                {"text": "⭐ Watchlist Kaise Banayein", "callback_data": "pref:wl_help"},
+            ],
+            [
+                {"text": "🌐 All Stocks Mode", "callback_data": "pref:wl_off"},
                 {"text": "🔄 Reset to Default", "callback_data": "pref:reset_ask"},
             ],
         ]
@@ -882,9 +918,38 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
         )
         return True
 
+    if q == "wl_help":
+        send_telegram_text(
+            chat_id,
+            "⭐ <b>Apni Personal Watchlist Banayein:</b>\n\n"
+            "Bas apne favourite stocks ke naam ya symbol likh kar bhej dein aise:\n"
+            "<code>watch: RELIANCE, TCS, HDFCBANK, HAL</code>\n\n"
+            "• Iske baad aapko <b>sirf unhi stocks</b> ki news aur events milenge!\n"
+            "• Wapas sabhi stocks chalu karne ke liye <code>all stocks</code> likhein ya Settings me <b>All Stocks Mode</b> dabayein.",
+        )
+        return True
+
+    if q == "wl_off" or q == "all stocks" or "all stocks" in q:
+        update_subscriber_prefs(conn, chat_id, watchlist_only=0)
+        send_telegram_text(chat_id, "🌐 <b>All Stocks Mode On!</b> Ab aapko poore NSE/BSE market ke alerts milenge.")
+        return True
+
+    if q.startswith("watch:") or q.startswith("watchlist:") or q.startswith("/watch "):
+        raw_stocks = text.split(":", 1)[1] if ":" in text else text.split(None, 1)[1]
+        cleaned = ", ".join(s.strip().upper() for s in raw_stocks.split(",") if s.strip())
+        if not cleaned:
+            send_telegram_text(chat_id, "⚠️ Kam se kam ek stock likhein, jaise: <code>watch: RELIANCE, TCS</code>")
+            return True
+        update_subscriber_prefs(conn, chat_id, watchlist=cleaned, watchlist_only=1)
+        send_telegram_text(
+            chat_id,
+            f"⭐ <b>Watchlist Saved!</b>\nAb aapko sirf in stocks ke alerts aayenge:\n<code>{html.escape(cleaned)}</code>\n\n(Wapas sabhi stocks ke liye <code>all stocks</code> likhein.)",
+        )
+        return True
+
     if q == "reset_confirm":
         update_subscriber_prefs(
-            conn, chat_id, instant_mode="smart", min_instant_score=DEFAULT_FLASH_SCORE, instant_cap="all"
+            conn, chat_id, instant_mode="smart", min_instant_score=DEFAULT_FLASH_SCORE, instant_cap="all", watchlist="", watchlist_only=0
         )
         send_telegram_text(
             chat_id,
@@ -1513,11 +1578,26 @@ def format_flash_alert(item: dict[str, str], analysis: NewsAnalysis) -> str:
     )
 
 
+def matches_watchlist(watchlist_csv: str, analysis: NewsAnalysis) -> bool:
+    terms = [t.strip().lower() for t in watchlist_csv.split(",") if t.strip()]
+    if not terms:
+        return True
+    haystack = f"{analysis.company_name} {analysis.ticker_or_code} {analysis.impacted_companies}".lower()
+    return any(t in haystack for t in terms)
+
+
 def should_send_instant_to_user(sub: dict, analysis: NewsAnalysis) -> bool:
     abs_score = abs(analysis.impact_score)
     # Never send low-impact noise (2, 5, 10) unless it is a genuine Governance Red Flag
     if abs_score < DIGEST_MIN_ABS_SCORE and not analysis.is_red_flag:
         return False
+
+    # Personal Watchlist-only filter
+    if sub.get("watchlist_only") and sub.get("watchlist"):
+        if not matches_watchlist(sub["watchlist"], analysis):
+            return False
+        # For user's own watchlist stocks, allow >= 25 impact immediately
+        return True
 
     cap_pref = sub["instant_cap"]
     if cap_pref != "all" and not analysis.is_sector_wide and analysis.market_cap != "Macro / Sector":
