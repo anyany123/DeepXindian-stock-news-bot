@@ -1,4 +1,3 @@
-```python
 """
 Indian Stock Market Personalised News & Upcoming Events Alert Bot
 =================================================================
@@ -579,4 +578,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-```
