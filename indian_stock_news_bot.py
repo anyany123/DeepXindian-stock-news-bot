@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import argparse
 import calendar
+from email.utils import parsedate_to_datetime
 import hashlib
 import html
 import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -364,6 +366,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("indian_stock_news_bot")
+DB_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -481,7 +484,7 @@ def score_to_horizon_label(score: int) -> str:
 # ---------------------------------------------------------------------------
 
 def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS seen_items (
@@ -1084,7 +1087,7 @@ def query_digest_rows(
 def send_filtered_digest(
     conn: sqlite3.Connection, chat_id: str, query_text: str
 ) -> None:
-    """Drafts and sends all matching updates in ONE single clean Telegram message."""
+    """Sends ALL matching updates cleanly (splits into Part 1/2 only if >3900 chars)."""
     label, rows = query_digest_rows(conn, query_text)
     if not rows:
         send_telegram_text(
@@ -1094,28 +1097,37 @@ def send_filtered_digest(
         )
         return
 
-    header = f"📋 <b>DIGEST: {html.escape(label)} ({len(rows)} Updates)</b>\n━━━━━━━━━━━━━━━━━━\n\n"
-    lines: list[str] = []
-    current_len = len(header)
-
+    entries: list[str] = []
     for name, ticker, mcap, _cat, score, etype, summ, link, htitle, pub_ist in rows:
         dot = "🟢" if score > 0 else "🔴"
         title_show = htitle or etype
         time_tag = f" • 🕒 {html.escape(pub_ist)}" if pub_ist else ""
-        entry = (
+        entries.append(
             f"{dot} <b>{html.escape(title_show)}</b> — "
             f"<a href=\"{html.escape(link)}\"><b>{html.escape(name)}</b></a> "
             f"({html.escape(ticker)} • {html.escape(mcap)} • <b>{score:+d}</b>{time_tag})\n"
             f"   <i>{html.escape(summ)}</i>"
         )
-        if current_len + len(entry) + 4 > 3900:
-            lines.append(f"<i>...aur {len(rows) - len(lines)} updates (narrow filter lagayein jaise 'mid cap 45+')</i>")
-            break
-        lines.append(entry)
-        current_len += len(entry) + 2
 
-    msg = header + "\n\n".join(lines)
-    send_telegram_text(chat_id, msg)
+    chunks: list[str] = []
+    current_chunk: list[str] = []
+    current_len = 0
+    for entry in entries:
+        if current_chunk and current_len + len(entry) + 2 > 3700:
+            chunks.append("\n\n".join(current_chunk))
+            current_chunk = [entry]
+            current_len = len(entry)
+        else:
+            current_chunk.append(entry)
+            current_len += len(entry) + 2
+    if current_chunk:
+        chunks.append("\n\n".join(current_chunk))
+
+    total_parts = len(chunks)
+    for idx, body in enumerate(chunks, start=1):
+        part_tag = f" (Part {idx}/{total_parts})" if total_parts > 1 else ""
+        header = f"📋 <b>DIGEST: {html.escape(label)} ({len(rows)} Updates){part_tag}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        send_telegram_text(chat_id, header + body)
 
 
 def sync_telegram_subscribers(conn: sqlite3.Connection) -> None:
@@ -1268,7 +1280,7 @@ def should_analyze(title: str, summary: str, feed_kind: str) -> bool:
 
 
 def format_published_ist(entry: dict) -> str:
-    """Converts RSS/Atom published timestamp to readable IST date & time."""
+    """Converts any RSS/Atom timestamp to exact readable IST date & time."""
     tm = entry.get("published_parsed") or entry.get("updated_parsed")
     if tm:
         try:
@@ -1277,8 +1289,30 @@ def format_published_ist(entry: dict) -> str:
             return dt_ist.strftime("%d %b %Y, %I:%M %p IST")
         except Exception:
             pass
-    raw = (entry.get("published") or entry.get("updated") or "").strip()
-    return raw if raw else "Time not specified"
+
+    raw = (
+        entry.get("published")
+        or entry.get("updated")
+        or entry.get("date")
+        or ""
+    ).strip()
+    if raw:
+        try:
+            dt = parsedate_to_datetime(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+        except Exception:
+            pass
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+        except Exception:
+            return raw
+
+    return datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
 
 def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
@@ -1904,10 +1938,24 @@ def main() -> None:
         run_cycle(client, conn)
         return
 
-    logger.info("Institutional Stock Bot started in 24/7 mode.")
+    def telegram_listener_loop() -> None:
+        logger.info("Instant Telegram listener started (1.5s polling).")
+        while True:
+            try:
+                with DB_LOCK:
+                    sync_telegram_subscribers(conn)
+            except Exception as exc:
+                logger.warning("Listener error: %s", exc)
+            time.sleep(1.5)
+
+    listener_thread = threading.Thread(target=telegram_listener_loop, daemon=True)
+    listener_thread.start()
+
+    logger.info("Institutional Stock Bot started in 24/7 instant mode.")
     while True:
         try:
-            run_cycle(client, conn)
+            with DB_LOCK:
+                run_cycle(client, conn)
         except Exception as exc:
             logger.exception("Unexpected error in polling cycle: %s", exc)
         time.sleep(POLL_INTERVAL_SECONDS)
