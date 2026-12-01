@@ -342,6 +342,7 @@ class UserQueryIntent(BaseModel):
         "add_watchlist",
         "set_watchlist_only",
         "remove_from_watchlist",
+        "show_watchlist",
         "clear_watchlist",
         "update_settings",
         "reset_to_normal",
@@ -1157,8 +1158,77 @@ def send_upcoming_events_list(conn: sqlite3.Connection, chat_id: str) -> None:
     )
 
 
+def resolve_indian_stocks_candidates(query: str, limit: int = 3) -> list[tuple[str, str, str]]:
+    """Returns up to `limit` unique Indian NSE/BSE stock matches: [(official_name, clean_symbol, yahoo_symbol), ...]."""
+    results: list[tuple[str, str, str]] = []
+    seen_clean: set[str] = set()
+    try:
+        resp = requests.get(
+            "https://query1.finance.yahoo.com/v1/finance/search",
+            params={"q": query, "quotesCount": 10, "newsCount": 0},
+            headers={"User-Agent": HTTP_HEADERS["User-Agent"]},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        quotes = resp.json().get("quotes", [])
+        # Prefer .NS first, then .BO
+        ns_first = sorted(
+            [q for q in quotes if q.get("symbol", "").endswith((".NS", ".BO"))],
+            key=lambda x: 0 if x.get("symbol", "").endswith(".NS") else 1,
+        )
+        for q in ns_first:
+            sym = q.get("symbol", "")
+            clean_sym = sym.rsplit(".", 1)[0]
+            if clean_sym in seen_clean:
+                continue
+            seen_clean.add(clean_sym)
+            name = q.get("longname") or q.get("shortname") or clean_sym
+            results.append((name, clean_sym, sym))
+            if len(results) >= limit:
+                break
+    except Exception as exc:
+        logger.debug("Yahoo stock search failed for '%s': %s", query, exc)
+    return results
+
+
+def resolve_indian_stock_via_yahoo(query: str) -> tuple[str, str, str] | None:
+    cands = resolve_indian_stocks_candidates(query, limit=1)
+    return cands[0] if cands else None
+
+
+def fetch_live_stock_news_fallback(stock_query: str) -> list[dict[str, str]]:
+    """Fetches latest headlines from Google News RSS when a stock has no cached news in last 36h."""
+    try:
+        from urllib.parse import quote_plus
+        url = f"https://news.google.com/rss/search?q={quote_plus(stock_query + ' share OR stock NSE BSE')}&hl=en-IN&gl=IN&ceid=IN:en"
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
+        resp.raise_for_status()
+        parsed = feedparser.parse(resp.content)
+        items = []
+        for entry in parsed.entries[:5]:
+            items.append(
+                {
+                    "title": entry.get("title", "").strip(),
+                    "summary": entry.get("summary", "").strip(),
+                    "link": entry.get("link", url).strip(),
+                    "published": format_published_ist(entry),
+                    "source": "Google News (Live)",
+                    "kind": "news",
+                }
+            )
+        return items
+    except Exception:
+        return []
+
+
 def send_stock_price_lookup(chat_id: str, official_name: str, symbol: str) -> None:
+    yahoo_sym = None
     q = fetch_yahoo_quote_details(f"{symbol}.NS") or fetch_yahoo_quote_details(f"{symbol}.BO")
+    if not q:
+        resolved = resolve_indian_stock_via_yahoo(official_name) or resolve_indian_stock_via_yahoo(symbol)
+        if resolved:
+            official_name, symbol, yahoo_sym = resolved
+            q = fetch_yahoo_quote_details(yahoo_sym)
     if not q:
         send_telegram_text(
             chat_id,
@@ -1218,6 +1288,32 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
 
     if q == "reset_cancel":
         send_telegram_text(chat_id, "✅ Reset cancel — aapki purani settings waise hi rahengi.")
+        return True
+
+    if text.startswith("wl_add_pick|"):
+        parts = text.split("|", 2)
+        if len(parts) == 3:
+            off_name, clean_sym = parts[1].strip(), parts[2].strip().upper()
+            pref = get_subscriber_pref(conn, chat_id)
+            existing = parse_watchlist_entries(pref["watchlist"])
+            if clean_sym not in {s for _n, s in existing}:
+                existing.append((off_name, clean_sym))
+            new_wl = "; ".join(f"{n} ({s})" for n, s in existing)
+            update_subscriber_prefs(conn, chat_id, watchlist=new_wl)
+            kb = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Haan (Sirf Watchlist)", "callback_data": "pref:wl_only_yes"},
+                        {"text": "❌ Nahi (Sabhi Rakhein)", "callback_data": "pref:wl_only_no"},
+                    ]
+                ]
+            }
+            send_telegram_text(
+                chat_id,
+                f"⭐ <b>Watchlist Updated!</b>\n━━━━━━━━━━━━━━━━━━\n{format_watchlist_display(new_wl)}\n\n"
+                f"❓ Kya aap <b>sirf in watchlist stocks</b> ke hi updates chahte hain (baaki sabhi updates band kar dein)?",
+                reply_markup=kb,
+            )
         return True
 
     if q == "wl_only_yes":
@@ -1321,9 +1417,12 @@ def process_natural_user_message(
     prompt = (
         f"User Message: {raw_text}\n\n"
         f"NEWS_LIST (Last 36h):\n{news_context}\n\n"
-        "Understand the Indian stock market user's message accurately. "
-        "Note: TMPV = Tata Motors Passenger Vehicles Ltd (symbol TMPV); HDFC = HDFC Bank Ltd (symbol HDFCBANK). "
-        "For unrelated non-stock personal chat, set intent_type='unrelated_chat'."
+        "Understand the Indian stock market user's message accurately.\n"
+        "IMPORTANT RULES:\n"
+        "- ANY mention of watchlist, add, remove, delete, stock, share, company name, price, news, alert, digest, settings, buy, sell is STOCK-RELATED — NEVER mark it as 'unrelated_chat'.\n"
+        "- If user asks to see their watchlist (e.g. 'watchlist dikhao', 'my watchlist'), set intent_type='show_watchlist'.\n"
+        "- If user asks to remove a stock from watchlist (e.g. 'Turtlemint ko remove kro watchlist se'), set intent_type='remove_from_watchlist' and fill stocks.\n"
+        "- TMPV = Tata Motors Passenger Vehicles Ltd (TMPV); HDFC = HDFC Bank Ltd (HDFCBANK); Turtlemint = Turtlemint Fintech Solutions Ltd (TURTLEMINT)."
     )
 
     intent: UserQueryIntent | None = None
@@ -1356,14 +1455,57 @@ def process_natural_user_message(
         )
         return
 
+    if intent.intent_type == "show_watchlist":
+        pref = get_subscriber_pref(conn, chat_id)
+        wl_disp = format_watchlist_display(pref["watchlist"])
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Sirf Watchlist Alerts", "callback_data": "pref:wl_only_yes"},
+                    {"text": "🌐 All Market Alerts", "callback_data": "pref:wl_only_no"},
+                ]
+            ]
+        }
+        send_telegram_text(
+            chat_id,
+            f"⭐ <b>Aapki Watchlist:</b>\n━━━━━━━━━━━━━━━━━━\n{wl_disp}\n\n"
+            "💡 <i>Add/Remove karne ke liye aap seedhe likh kar bhi bhej sakte hain:</i>\n"
+            "• <code>Turtlemint add karo</code>\n"
+            "• <code>Turtlemint remove karo</code>",
+            reply_markup=kb,
+        )
+        return
+
     if intent.intent_type == "add_watchlist" and intent.stocks:
         pref = get_subscriber_pref(conn, chat_id)
         existing = parse_watchlist_entries(pref["watchlist"])
         existing_syms = {sym for _n, sym in existing}
-        for st in intent.stocks:
-            if st.symbol.upper() not in existing_syms:
-                existing.append((st.official_name, st.symbol.upper()))
-                existing_syms.add(st.symbol.upper())
+        # If single stock query is ambiguous (multiple close matches and user didn't give exact symbol), ask confirmation
+        if len(intent.stocks) == 1:
+            st = intent.stocks[0]
+            cands = resolve_indian_stocks_candidates(st.official_name, limit=3) or resolve_indian_stocks_candidates(st.symbol, limit=3)
+            if len(cands) > 1 and st.symbol.upper() not in {c[1] for c in cands[:1]}:
+                buttons = [
+                    [{"text": f"➕ {c[0]} ({c[1]})", "callback_data": f"pref:wl_add_pick|{c[0][:35]}|{c[1]}"}]
+                    for c in cands
+                ]
+                send_telegram_text(
+                    chat_id,
+                    f"🤔 Shyd aap inme se kisi stock ke baare me poochh rahe the — confirm karne ke liye tap karein:",
+                    reply_markup={"inline_keyboard": buttons},
+                )
+                return
+            off_name, clean_sym = (cands[0][0], cands[0][1]) if cands else (st.official_name, st.symbol.upper())
+            if clean_sym not in existing_syms:
+                existing.append((off_name, clean_sym))
+                existing_syms.add(clean_sym)
+        else:
+            for st in intent.stocks:
+                resolved = resolve_indian_stock_via_yahoo(st.official_name) or resolve_indian_stock_via_yahoo(st.symbol)
+                off_name, clean_sym = (resolved[0], resolved[1]) if resolved else (st.official_name, st.symbol.upper())
+                if clean_sym not in existing_syms:
+                    existing.append((off_name, clean_sym))
+                    existing_syms.add(clean_sym)
         new_wl = "; ".join(f"{n} ({s})" for n, s in existing)
         update_subscriber_prefs(conn, chat_id, watchlist=new_wl)
         keyboard = {
@@ -1399,9 +1541,13 @@ def process_natural_user_message(
     if intent.intent_type == "remove_from_watchlist" and intent.stocks:
         pref = get_subscriber_pref(conn, chat_id)
         remove_syms = {st.symbol.upper() for st in intent.stocks}
+        remove_words = [
+            w.lower() for st in intent.stocks
+            for w in re.findall(r"[a-z0-9]+", st.official_name) if len(w) >= 4
+        ]
         remaining = [
             (n, s) for n, s in parse_watchlist_entries(pref["watchlist"])
-            if s not in remove_syms
+            if s not in remove_syms and not any(w in n.lower() for w in remove_words)
         ]
         new_wl = "; ".join(f"{n} ({s})" for n, s in remaining)
         update_subscriber_prefs(conn, chat_id, watchlist=new_wl, watchlist_only=0 if not remaining else pref["watchlist_only"])
@@ -1459,6 +1605,39 @@ def process_natural_user_message(
         if sk:
             seen_s.add(sk)
         deduped.append(r)
+
+    if not deduped and intent.stocks:
+        # Live Google News fallback for specific stock queries (like newly listed IPOs / niche stocks)
+        target_name = intent.stocks[0].official_name
+        live_items = fetch_live_stock_news_fallback(target_name)
+        if live_items:
+            analyzed = analyze_batch(client, live_items[:4])
+            live_entries = []
+            for idx_l, litem in enumerate(live_items[:4]):
+                an = analyzed.get(idx_l)
+                if not an:
+                    continue
+                dot = "🟢" if an.impact_score > 0 else ("🔴" if an.impact_score < 0 else "⚪")
+                live_entries.append(
+                    f"{dot} <b>{html.escape(an.headline_title)}</b>\n"
+                    f"📊 <b>Impact Score:</b> {an.impact_score:+d}/100\n"
+                    f"🕒 <b>News Time:</b> {html.escape(litem['published'])}\n"
+                    f"📝 <b>AI Summary:</b> {html.escape(an.summary_hinglish)}\n"
+                    f"🔗 <a href=\"{html.escape(litem['link'])}\">Source Link</a>"
+                )
+            if live_entries:
+                footer_l = (
+                    "\n\n⚠️ <i>Warning: Yeh sirf latest news par based hai, SEBI-registered advice nahi.</i>"
+                    if intent.intent_type == "buy_sell_query"
+                    else ""
+                )
+                send_telegram_text(
+                    chat_id,
+                    f"🔍 <b>Latest Live News: {html.escape(target_name)}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+                    + "\n\n".join(live_entries)
+                    + footer_l,
+                )
+                return
 
     if not deduped:
         disclaimer = (
@@ -1929,16 +2108,36 @@ def format_flash_alert(item: dict[str, str], analysis: NewsAnalysis) -> str:
     )
 
 
+COMMON_GROUP_PREFIXES = {
+    "tata", "adani", "reliance", "bajaj", "birla", "aditya", "mahindra",
+    "hdfc", "icici", "sbi", "kotak", "axis", "hero", "larsen", "jsw",
+    "jindal", "godrej", "hinduja", "sun", "india", "indian", "bharat",
+    "national", "state", "bank", "new", "shri", "sri",
+}
+
+
 def matches_watchlist(watchlist_str: str, analysis: NewsAnalysis) -> bool:
     entries = parse_watchlist_entries(watchlist_str)
     if not entries:
         return True
     haystack = f"{analysis.company_name} {analysis.ticker_or_code} {analysis.impacted_companies}".lower()
     for name, sym in entries:
-        if sym.lower() in haystack:
+        if sym and sym.lower() in haystack:
             return True
-        short_name = re.sub(r"\b(ltd|limited|india|private|pvt)\b", "", name.lower()).strip()
-        if short_name and short_name in haystack:
+        cleaned = re.sub(
+            r"\b(ltd|limited|india|private|pvt|solutions|fintech|technologies|technology|industries|ind|services|enterprises|corp|corporation|holdings|group|global)\b",
+            "",
+            name.lower(),
+        )
+        words = [w for w in re.findall(r"[a-z0-9]+", cleaned) if len(w) >= 3]
+        if not words:
+            continue
+        # Match full cleaned name OR 2-word prefix OR unique 1st brand word (e.g. 'turtlemint')
+        if " ".join(words) in haystack:
+            return True
+        if len(words) >= 2 and f"{words[0]} {words[1]}" in haystack:
+            return True
+        if words[0] not in COMMON_GROUP_PREFIXES and len(words[0]) >= 4 and words[0] in haystack:
             return True
     return False
 
