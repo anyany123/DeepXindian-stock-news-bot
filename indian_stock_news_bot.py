@@ -777,6 +777,15 @@ def mark_seen(
     conn.commit()
 
 
+def normalize_stock_key(company_name: str, ticker: str = "") -> str:
+    """Normalizes company/ticker so 'Hero MotoCorp' and 'Hero MotoCorp Ltd' map to one key."""
+    t = (ticker or "").strip().lower()
+    if t and t not in ("n/a", "na", "sector", "macro", "none"):
+        return re.sub(r"[^a-z0-9]", "", t)
+    name = re.sub(r"\b(ltd|limited|india|private|pvt|corp|corporation|industries|ind)\b", "", (company_name or "").lower())
+    return re.sub(r"[^a-z0-9]", "", name)
+
+
 def is_in_cooldown(
     conn: sqlite3.Connection, key_name: str, hours: int = COMPANY_COOLDOWN_HOURS
 ) -> bool:
@@ -1015,7 +1024,7 @@ def query_digest_rows(
     cutoff = int(time.time()) - (36 * 3600)
     cur = conn.execute(
         """
-        SELECT company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist
+        SELECT company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist, created_at
         FROM digest_queue
         WHERE created_at >= ?
         ORDER BY ABS(score) DESC
@@ -1055,7 +1064,7 @@ def query_digest_rows(
 
     filtered = []
     for row in rows:
-        _name, _ticker, mcap, cat, score, _etype, _summ, _link, _ht, _pub = row
+        _name, _ticker, mcap, cat, score, _etype, _summ, _link, _ht, _pub, _cat_ts = row
         if abs(score) < min_abs:
             continue
         if cap_filter:
@@ -1081,7 +1090,16 @@ def query_digest_rows(
     if cat_filter:
         title_parts.append(cat_filter)
     label = " | ".join(title_parts) if title_parts else "All Queued Updates"
-    return label, filtered
+    deduped = []
+    seen_keys = set()
+    for r in filtered:
+        skey = normalize_stock_key(r[0], r[1])
+        if skey and skey in seen_keys:
+            continue
+        if skey:
+            seen_keys.add(skey)
+        deduped.append(r)
+    return label, deduped
 
 
 def send_filtered_digest(
@@ -1098,10 +1116,12 @@ def send_filtered_digest(
         return
 
     entries: list[str] = []
-    for name, ticker, mcap, _cat, score, etype, summ, link, htitle, pub_ist in rows:
+    for name, ticker, mcap, _cat, score, etype, summ, link, htitle, pub_ist, created_ts in rows:
         dot = "🟢" if score > 0 else "🔴"
         title_show = htitle or etype
-        time_tag = f" • 🕒 {html.escape(pub_ist)}" if pub_ist else ""
+        if not pub_ist or pub_ist == "Time not specified":
+            pub_ist = datetime.fromtimestamp(created_ts, tz=timezone.utc).astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+        time_tag = f" • 🕒 {html.escape(pub_ist)}"
         entries.append(
             f"{dot} <b>{html.escape(title_show)}</b> — "
             f"<a href=\"{html.escape(link)}\"><b>{html.escape(name)}</b></a> "
@@ -1475,6 +1495,7 @@ STRICT INSTITUTIONAL RULES & GUARDRAILS:
 6. PROMOTER / FII-DII DEALS (kind='insider' or stake news, category='Promoter / FII-DII'): Promoter open-market buying / FII-DII stake increase is positive (+45 to +75); heavy promoter selling / anchor lock-in unlock is negative (-40 to -70).
 7. SHARP TRIGGERS (category='Rating / USFDA / Index'): MSCI/Nifty/FTSE inclusion/exclusion, ASM/ESM/F&O ban, Credit Rating upgrade/downgrade, USFDA EIR/Form 483/Import Alert, Commercial Production start, Turnaround/Debt-Free.
 8. MARKET CAP & SME RISK: Classify market_cap accurately ('Large Cap', 'Mid Cap', 'Small Cap', 'Micro / SME', or 'Macro / Sector'). Set is_sme_or_circuit_risk=true for illiquid SME/micro-caps.
+9. INDIA-ONLY RELEVANCE: If an item from a global feed is about a foreign company or crypto token (e.g., US crypto, individual US/EU stocks) with NO direct Indian listed stock or Indian sector impact, set impact_score=0.
 
 SCORING HORIZON (-100 to +100):
 - +75..+100: 1-2 days | +50..+74: within 1 month | +25..+49: 1-2 months | +1..+24: long term
@@ -1883,7 +1904,7 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                 if is_in_cooldown(conn, cd_key, hours=SECTOR_COOLDOWN_HOURS):
                     continue
             elif not analysis.is_red_flag:
-                cd_key = analysis.company_name
+                cd_key = normalize_stock_key(analysis.company_name, analysis.ticker_or_code)
                 if is_in_cooldown(conn, cd_key, hours=COMPANY_COOLDOWN_HOURS):
                     continue
             else:
