@@ -3,7 +3,7 @@ name: Indian Stock News 24x7 Bot
 on:
   schedule:
     # Har 15 minute me 24/7 automatically run hoga
-    - cron: '*/15 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch: # Manual test run button ke liye
 
 jobs:
