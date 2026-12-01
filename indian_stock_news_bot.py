@@ -459,6 +459,26 @@ class MarketOutlookResponse(BaseModel):
     )
 
 
+class UserQueryIntent(BaseModel):
+    intent_type: Literal["ask_news_query", "set_watchlist", "reset_to_normal", "set_preference"] = Field(
+        description=(
+            "'ask_news_query' if user is asking about today's news/deals/events (e.g. 'aaj kis company me promoter holding badhi he'). "
+            "'set_watchlist' if user wants to ONLY receive alerts for specific stock(s) (e.g. 'muje hdfc bank ke hi updates bhejna'). "
+            "'reset_to_normal' if user wants to restore normal all-market alerts (e.g. 'normal kar do', 'all stocks'). "
+            "'set_preference' if user wants to change score threshold or cap filter."
+        )
+    )
+    watchlist_stocks_csv: str = Field(
+        description="If intent_type=='set_watchlist', comma-separated stock name AND NSE ticker variations (e.g. 'HDFC BANK, HDFCBANK'). Else empty."
+    )
+    matching_row_ids: list[int] = Field(
+        description="If intent_type=='ask_news_query', list of integer IDs from the provided NEWS_LIST that match the user's question."
+    )
+    reply_note_hinglish: str = Field(
+        description="Short 1-line Hinglish header/note for the user's query."
+    )
+
+
 def score_to_horizon_label(score: int) -> str:
     if score >= 75:
         return "1–2 Days me Tezi (Immediate Bullish)"
@@ -1150,7 +1170,155 @@ def send_filtered_digest(
         send_telegram_text(chat_id, header + body)
 
 
-def sync_telegram_subscribers(conn: sqlite3.Connection) -> None:
+def process_natural_user_message(
+    client: genai.Client, conn: sqlite3.Connection, chat_id: str, raw_text: str
+) -> None:
+    """Uses Gemini to answer today's news questions OR set stock-only watchlist cleanly."""
+    # First check fast rule-based pref/score commands
+    with DB_LOCK:
+        handled_fast = handle_pref_command(conn, chat_id, raw_text)
+    if handled_fast:
+        return
+
+    cutoff = int(time.time()) - (36 * 3600)
+    with DB_LOCK:
+        rows = conn.execute(
+            """
+            SELECT id, company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist, created_at
+            FROM digest_queue
+            WHERE created_at >= ?
+            ORDER BY created_at DESC
+            LIMIT 60
+            """,
+            (cutoff,),
+        ).fetchall()
+
+    news_lines = []
+    row_map: dict[int, tuple] = {}
+    for r in rows:
+        rid, cname, ticker, mcap, cat, score, etype, summ, link, htitle, pub_ist, cts = r
+        row_map[rid] = r
+        news_lines.append(
+            f"ID={rid} | {cname} ({ticker}, {mcap}) | Cat={cat} | Score={score:+d} | Title={htitle or etype} | Summary={summ}"
+        )
+    news_context = "\n".join(news_lines) if news_lines else "No news items stored in last 36 hours."
+
+    prompt = (
+        f"User Message: {raw_text}\n\n"
+        f"NEWS_LIST (Last 36h):\n{news_context}\n\n"
+        "Classify the user's intent:\n"
+        "- If they ask a question (e.g., 'aaj kis company me promoter holding badhi he', 'koi pharma news?'), pick all matching IDs from NEWS_LIST.\n"
+        "- If they ask to send ONLY updates of specific stock(s) (e.g., 'muje hdfc bank ke hi updates bhejna'), set intent_type='set_watchlist' and put stock name + NSE symbol in watchlist_stocks_csv.\n"
+        "- If they ask to go back to normal/all stocks, set intent_type='reset_to_normal'."
+    )
+
+    intent: UserQueryIntent | None = None
+    for model_name in (GEMINI_MODEL, FALLBACK_MODEL):
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=UserQueryIntent,
+                    temperature=0.1,
+                ),
+            )
+            if resp.text:
+                intent = UserQueryIntent.model_validate_json(resp.text)
+                break
+        except Exception as exc:
+            logger.warning("Natural query AI failed on %s: %s", model_name, exc)
+            time.sleep(2)
+
+    if intent is None:
+        send_filtered_digest(conn, chat_id, raw_text)
+        return
+
+    if intent.intent_type == "set_watchlist" and intent.watchlist_stocks_csv.strip():
+        cleaned = ", ".join(
+            s.strip().upper() for s in intent.watchlist_stocks_csv.split(",") if s.strip()
+        )
+        with DB_LOCK:
+            update_subscriber_prefs(conn, chat_id, watchlist=cleaned, watchlist_only=1)
+        send_telegram_text(
+            chat_id,
+            f"⭐ <b>Watchlist Mode Activated!</b>\n\n"
+            f"Aapke liye default all-market alerts band karke ab <b>sirf</b> in stocks ke updates bheje jayenge:\n"
+            f"<code>{html.escape(cleaned)}</code>\n\n"
+            f"🔄 <b>Wapas normal (default 65+ all-market) karne ke liye:</b> bas likh kar bhejein <code>all stocks</code> (ya <code>/settings</code> me <b>Reset to Default</b> dabayein).",
+        )
+        return
+
+    if intent.intent_type == "reset_to_normal":
+        with DB_LOCK:
+            update_subscriber_prefs(
+                conn,
+                chat_id,
+                instant_mode="smart",
+                min_instant_score=DEFAULT_FLASH_SCORE,
+                instant_cap="all",
+                watchlist="",
+                watchlist_only=0,
+            )
+        send_telegram_text(
+            chat_id,
+            f"🔄 <b>Normal Mode Restored!</b>\nAb aapko wapas default settings (Score <b>{DEFAULT_FLASH_SCORE}+</b> all-market alerts + 8:30 PM Digest) milenge.",
+        )
+        return
+
+    # ask_news_query (DO NOT modify user's normal settings!)
+    matched_rows = [row_map[mid] for mid in intent.matching_row_ids if mid in row_map]
+    # Deduplicate by normalized stock key
+    deduped = []
+    seen_s = set()
+    for r in matched_rows:
+        sk = normalize_stock_key(r[1], r[2])
+        if sk and sk in seen_s:
+            continue
+        if sk:
+            seen_s.add(sk)
+        deduped.append(r)
+
+    if not deduped:
+        send_telegram_text(
+            chat_id,
+            f"🔍 <b>Query:</b> {html.escape(raw_text)}\n\n"
+            "Aaj (pichle 36 ghante) me is topic par koi matching news nahi mili.",
+        )
+        return
+
+    entries = []
+    for _rid, cname, ticker, mcap, _cat, score, etype, summ, link, htitle, pub_ist, cts in deduped:
+        dot = "🟢" if score > 0 else "🔴"
+        title_show = htitle or etype
+        if not pub_ist or pub_ist == "Time not specified":
+            pub_ist = datetime.fromtimestamp(cts, tz=timezone.utc).astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+        entries.append(
+            f"{dot} <b>{html.escape(title_show)}</b>\n"
+            f"🏢 <b>{html.escape(cname)}</b> ({html.escape(ticker)} • {html.escape(mcap)})\n"
+            f"📊 <b>Impact Score:</b> {score:+d}/100\n"
+            f"🕒 <b>News Time:</b> {html.escape(pub_ist)}\n"
+            f"📝 <b>AI Summary:</b> {html.escape(summ)}\n"
+            f"🔗 <a href=\"{html.escape(link)}\">Source Link</a>"
+        )
+
+    header = f"🔍 <b>{html.escape(intent.reply_note_hinglish)} ({len(deduped)} Found)</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+    chunk: list[str] = []
+    clen = len(header)
+    for ent in entries:
+        if chunk and clen + len(ent) + 2 > 3800:
+            send_telegram_text(chat_id, header + "\n\n".join(chunk))
+            chunk = [ent]
+            clen = len(ent)
+        else:
+            chunk.append(ent)
+            clen += len(ent) + 2
+    if chunk:
+        send_telegram_text(chat_id, header + "\n\n".join(chunk))
+
+
+def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | None = None) -> None:
     last_offset = get_state(conn, "last_update_id")
     params: dict[str, int] = {"timeout": 2}
     if last_offset is not None:
@@ -1272,7 +1440,11 @@ def sync_telegram_subscribers(conn: sqlite3.Connection) -> None:
             if is_blocked_user(conn, chat_id):
                 continue
             add_subscriber(conn, chat_id, username, first_name)
-            if not handle_pref_command(conn, chat_id, raw_text):
+            if text.startswith("/digest"):
+                send_filtered_digest(conn, chat_id, raw_text)
+            elif client is not None:
+                process_natural_user_message(client, conn, chat_id, raw_text)
+            elif not handle_pref_command(conn, chat_id, raw_text):
                 send_filtered_digest(conn, chat_id, raw_text)
 
     set_state(conn, "last_update_id", str(max_update_id))
@@ -1956,7 +2128,7 @@ def main() -> None:
     conn = init_db(DB_PATH)
 
     if args.once:
-        sync_telegram_subscribers(conn)
+        sync_telegram_subscribers(conn, client)
         run_cycle(client, conn)
         return
 
@@ -1964,8 +2136,7 @@ def main() -> None:
         logger.info("Instant Telegram listener started (1.5s polling).")
         while True:
             try:
-                with DB_LOCK:
-                    sync_telegram_subscribers(conn)
+                sync_telegram_subscribers(conn, client)
             except Exception as exc:
                 logger.warning("Listener error: %s", exc)
             time.sleep(1.5)
