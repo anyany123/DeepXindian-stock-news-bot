@@ -1,3 +1,4 @@
+
 """
 Indian Stock Market Institutional-Grade Public News, Watchlist & Research Bot
 =============================================================================
@@ -848,7 +849,9 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     keyboard = {
         "inline_keyboard": [
             [
-                {"text": f"🔔 Alerts ON ({pref['min_instant_score']}+ & Watchlist)", "callback_data": "pref:mode_default65"},
+                {"text": "🔔 All Alert On (Stock with 65+ impact and watchlist)", "callback_data": "pref:mode_default65"},
+            ],
+            [
                 {"text": "🔍 Search Live Stock News", "callback_data": "menu:stock_search"},
             ],
             [
@@ -870,7 +873,7 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
 
 def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
     pref = get_subscriber_pref(conn, chat_id)
-    dig_text = "🔕 Digest Band Karein" if pref["digest_enabled"] else "🔔 Digest Chalu Karein"
+    dig_text = "🔕 Newspaper Band Karein" if pref["digest_enabled"] else "🔔 Newspaper Chalu Karein"
     dig_cb = "pref:digest_off" if pref["digest_enabled"] else "pref:digest_on"
     wl_btn_text = "🌐 All Stocks Mode" if pref["watchlist_only"] else "⭐ Watchlist Mode"
     wl_btn_cb = "pref:wl_off" if pref["watchlist_only"] else "menu:watchlist"
@@ -880,7 +883,7 @@ def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
         f"━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Instant Threshold:</b> {pref['min_instant_score']}+\n"
         f"• <b>Market Cap:</b> {pref['instant_cap'].upper()}\n"
-        f"• <b>8:30 PM Digest:</b> {'ON' if pref['digest_enabled'] else 'OFF'}\n"
+        f"• <b>8:30 PM Newspaper:</b> {'ON' if pref['digest_enabled'] else 'OFF'}\n"
         f"• <b>Watchlist Only:</b> {'YES' if pref['watchlist_only'] else 'NO'}"
     )
     keyboard = {
@@ -928,7 +931,7 @@ def send_digest_summary_card(conn: sqlite3.Connection, chat_id: str | None = Non
 
     if not unique_rows:
         if chat_id:
-            send_telegram_text(chat_id, "🌙 Aaj ke liye abhi koi queued digest update nahi hai.")
+            send_telegram_text(chat_id, "🌙 Aaj ke liye abhi koi queued newspaper update nahi hai.")
         return
 
     now_ist = datetime.now(IST)
@@ -1097,7 +1100,7 @@ def send_filtered_digest(conn: sqlite3.Connection, chat_id: str, query_text: str
     total_parts = len(chunks)
     for idx, body in enumerate(chunks, start=1):
         part_tag = f" (Part {idx}/{total_parts})" if total_parts > 1 else ""
-        header = f"📋 <b>DIGEST: {html.escape(label)} ({len(rows)} Updates){part_tag}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        header = f"📰 <b>STOCK NEWSPAPER: {html.escape(label)} ({len(rows)} Updates){part_tag}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
         send_telegram_text(chat_id, header + body)
 
 
@@ -1345,12 +1348,12 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
 
     if q == "digest_off":
         update_subscriber_prefs(conn, chat_id, digest_enabled=0)
-        send_telegram_text(chat_id, "🔕 <b>8:30 PM Digest Band</b> kar diya gaya hai.")
+        send_telegram_text(chat_id, "🔕 <b>8:30 PM Newspaper Band</b> kar diya gaya hai.")
         return True
 
     if q == "digest_on":
         update_subscriber_prefs(conn, chat_id, digest_enabled=1)
-        send_telegram_text(chat_id, "🔔 <b>8:30 PM Digest Chalu</b> kar diya gaya hai.")
+        send_telegram_text(chat_id, "🔔 <b>8:30 PM Newspaper Chalu</b> kar diya gaya hai.")
         return True
 
     if q == "mode_all":
@@ -1360,7 +1363,7 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
 
     if q == "mode_default65":
         update_subscriber_prefs(conn, chat_id, instant_mode="smart", min_instant_score=DEFAULT_FLASH_SCORE, instant_cap="all")
-        send_telegram_text(chat_id, f"✅ Default mode set: <b>Score {DEFAULT_FLASH_SCORE}+</b> instant aur 8:30 PM Digest.")
+        send_telegram_text(chat_id, f"✅ Default mode set: <b>Score {DEFAULT_FLASH_SCORE}+</b> instant aur 8:30 PM Market Newspaper.")
         return True
 
     if q == "cap_large":
@@ -1587,7 +1590,7 @@ def process_natural_user_message(
             f"✅ <b>Settings Updated!</b>\n"
             f"• <b>Market Cap:</b> {pref['instant_cap'].upper()}\n"
             f"• <b>Instant Score:</b> {pref['min_instant_score']}+\n"
-            f"• <b>8:30 PM Digest:</b> {'ON' if pref['digest_enabled'] else 'OFF'}\n\n"
+            f"• <b>8:30 PM Newspaper:</b> {'ON' if pref['digest_enabled'] else 'OFF'}\n\n"
             f"Ab aapko sirf isi setting ke hisaab se updates milenge.",
         )
         return
@@ -1775,7 +1778,7 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                     "• 🟢 <b>+25 to +49:</b> 1–2 Months me Tezi (Medium-Term)\n"
                     "• 🟢 <b>+1 to +24:</b> Long-Term Gain (MoU capped at +25)\n"
                     "• 🔴 <b>-1 to -100:</b> Negative Side (Red Flags: -75 to -100)\n\n"
-                    f"🛡️ <b>Default {DEFAULT_FLASH_SCORE}+ Kyun?</b> Taaki aapka phone spam na ho aur sirf high-conviction moves turant aayein (baaki sab 8:30 PM Digest me).",
+                    f"🛡️ <b>Default {DEFAULT_FLASH_SCORE}+ Kyun?</b> Taaki aapka phone spam na ho aur sirf high-conviction moves turant aayein (baaki sab 8:30 PM Stock Newspaper me).",
                 )
             elif cb_data == "menu:settings":
                 send_settings_menu(conn, chat_id)
