@@ -1,4 +1,3 @@
-
 """
 Indian Stock Market Institutional-Grade Public News, Watchlist & Research Bot
 =============================================================================
@@ -348,6 +347,7 @@ class UserQueryIntent(BaseModel):
         "update_settings",
         "reset_to_normal",
         "price_lookup",
+        "market_prediction",
         "ask_news_query",
         "buy_sell_query",
         "unrelated_chat",
@@ -360,6 +360,7 @@ class UserQueryIntent(BaseModel):
             "'update_settings': user wants to change digest on/off, market cap, or score threshold (e.g. 'digest nahi chahiye sirf large cap chahiye', '55 se up instant'). "
             "'reset_to_normal': user wants to restore default all-market settings ('all stocks', 'normal kar do'). "
             "'price_lookup': user asks current share price of an Indian stock (e.g. 'reliance price', 'hdfcbank cmp'). "
+            "'market_prediction': user asks how market/Nifty/Sensex will perform tomorrow or next day or overall market outlook (e.g. 'kal market kaisa rahega', 'tomorrow nifty prediction'). "
             "'ask_news_query': user asks about today's news/deals/events (e.g. 'aaj kis company me promoter holding badhi he'). "
             "'buy_sell_query': user asks buy/sell view or recommendation on a stock based on news. "
             "'unrelated_chat': non-stock personal or casual chat."
@@ -1207,28 +1208,80 @@ def resolve_indian_stock_via_yahoo(query: str) -> tuple[str, str, str] | None:
 
 
 def fetch_live_stock_news_fallback(stock_query: str) -> list[dict[str, str]]:
-    """Fetches latest headlines from Google News RSS when a stock has no cached news in last 36h."""
-    try:
-        from urllib.parse import quote_plus
-        url = f"https://news.google.com/rss/search?q={quote_plus(stock_query + ' share OR stock NSE BSE')}&hl=en-IN&gl=IN&ceid=IN:en"
-        resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
-        resp.raise_for_status()
-        parsed = feedparser.parse(resp.content)
-        items = []
-        for entry in parsed.entries[:5]:
-            items.append(
-                {
-                    "title": entry.get("title", "").strip(),
-                    "summary": entry.get("summary", "").strip(),
-                    "link": entry.get("link", url).strip(),
-                    "published": format_published_ist(entry),
-                    "source": "Google News (Live)",
-                    "kind": "news",
-                }
+    """Fetches latest headlines from Google News RSS + Yahoo Finance using short clean brand name."""
+    from urllib.parse import quote_plus
+    short_q = re.sub(
+        r"\b(ltd|limited|india|private|pvt|services|solutions|technologies|industries|corp|corporation)\b",
+        "",
+        stock_query,
+        flags=re.IGNORECASE,
+    ).strip()
+    short_q = re.sub(r"\s+", " ", short_q) or stock_query
+    items: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+
+    # Source 1: Google News RSS (broad 30d Indian market query so small-caps are never missed)
+    for query_str in (f"{short_q} share OR stock", f"{short_q} NSE OR BSE"):
+        if len(items) >= 5:
+            break
+        try:
+            url = f"https://news.google.com/rss/search?q={quote_plus(query_str)}&hl=en-IN&gl=IN&ceid=IN:en"
+            resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
+            resp.raise_for_status()
+            parsed = feedparser.parse(resp.content)
+            for entry in parsed.entries[:5]:
+                t = entry.get("title", "").strip()
+                if not t or t.lower() in seen_titles:
+                    continue
+                seen_titles.add(t.lower())
+                items.append(
+                    {
+                        "title": t,
+                        "summary": entry.get("summary", "").strip(),
+                        "link": entry.get("link", url).strip(),
+                        "published": format_published_ist(entry),
+                        "source": "Google News (Live)",
+                        "kind": "news",
+                    }
+                )
+        except Exception:
+            pass
+
+    # Source 2: Yahoo Finance news search fallback
+    if len(items) < 3:
+        try:
+            r = requests.get(
+                "https://query1.finance.yahoo.com/v1/finance/search",
+                params={"q": short_q, "quotesCount": 2, "newsCount": 5},
+                headers={"User-Agent": HTTP_HEADERS["User-Agent"]},
+                timeout=10,
             )
-        return items
-    except Exception:
-        return []
+            r.raise_for_status()
+            for n in r.json().get("news", [])[:4]:
+                t = (n.get("title") or "").strip()
+                if not t or t.lower() in seen_titles:
+                    continue
+                seen_titles.add(t.lower())
+                ts = n.get("providerPublishTime")
+                pub = (
+                    datetime.fromtimestamp(ts, tz=timezone.utc).astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+                    if ts
+                    else datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
+                )
+                items.append(
+                    {
+                        "title": t,
+                        "summary": t,
+                        "link": n.get("link", "https://finance.yahoo.com"),
+                        "published": pub,
+                        "source": n.get("publisher", "Yahoo Finance"),
+                        "kind": "news",
+                    }
+                )
+        except Exception:
+            pass
+
+    return items[:5]
 
 
 def send_stock_price_lookup(chat_id: str, official_name: str, symbol: str) -> None:
@@ -1599,6 +1652,46 @@ def process_natural_user_message(
         handle_pref_command(conn, chat_id, "reset_confirm")
         return
 
+    if intent.intent_type == "market_prediction":
+        quotes_lines = []
+        for label, sym in GLOBAL_TICKERS:
+            q = fetch_yahoo_quote_details(sym)
+            if q:
+                dot = "🟢" if q["pct"] >= 0 else "🔴"
+                quotes_lines.append(f"{dot} {label}: {q['price']:,.2f} ({q['pct']:+.2f}%)")
+        quotes_text = "\n".join(quotes_lines) if quotes_lines else "Live quotes unavailable."
+        fii_dii = fetch_nse_fii_dii()
+        top_news = "\n".join(news_lines[:15]) if news_lines else "No major cached news."
+        pred_prompt = (
+            f"User Question: {raw_text}\n\n"
+            f"LIVE GLOBAL & INDIA DATA:\n{quotes_text}\n\n"
+            f"FII / DII DATA:\n{re.sub(r'<[^>]+>', '', fii_dii)}\n\n"
+            f"LATEST TOP MARKET NEWS:\n{top_news}\n\n"
+            "Act as a 50-year Indian stock market veteran. Give a DEEP, structured next-day / market prediction in clear Hinglish:\n"
+            "1. Overall Bias (Bullish / Bearish / Sideways & Volatile)\n"
+            "2. Global & VIX/Crude/Yield Cues\n"
+            "3. FII/DII & Domestic Triggers\n"
+            "4. Top 3 Sectors to Watch (Positive & Negative)\n"
+            "Keep it concise (under 15 lines), factual to the data above, no markdown tables."
+        )
+        analysis_text = "Market data ke hisaab se global cues aur VIX par nazar rakhein."
+        for mname in (GEMINI_MODEL, FALLBACK_MODEL):
+            try:
+                resp = client.models.generate_content(model=mname, contents=pred_prompt)
+                if resp.text:
+                    analysis_text = resp.text.strip()
+                    break
+            except Exception:
+                time.sleep(2)
+        send_telegram_text(
+            chat_id,
+            f"🧭 <b>DEEP MARKET ANALYSIS & PREDICTION</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"{html.escape(analysis_text)}\n\n"
+            f"⚠️ <i>Warning: Yeh sirf live global/domestic data aur news par based AI analysis hai, SEBI-registered financial advice nahi.</i>",
+        )
+        return
+
     if intent.intent_type == "price_lookup" and intent.stocks:
         for st in intent.stocks[:3]:
             send_stock_price_lookup(chat_id, st.official_name, st.symbol.upper())
@@ -1617,33 +1710,48 @@ def process_natural_user_message(
         deduped.append(r)
 
     if not deduped and intent.stocks:
-        # Live Google News fallback for specific stock queries (like newly listed IPOs / niche stocks)
-        target_name = intent.stocks[0].official_name
-        live_items = fetch_live_stock_news_fallback(target_name)
+        st = intent.stocks[0]
+        resolved = resolve_indian_stock_via_yahoo(st.official_name) or resolve_indian_stock_via_yahoo(st.symbol)
+        off_name, clean_sym = (resolved[0], resolved[1]) if resolved else (st.official_name, st.symbol.upper())
+        q_live = fetch_yahoo_quote_details(f"{clean_sym}.NS") or fetch_yahoo_quote_details(f"{clean_sym}.BO")
+        price_banner = ""
+        if q_live:
+            pdot = "🟢" if q_live["pct"] >= 0 else "🔴"
+            h52 = f"₹{q_live['high52']:,.2f}" if q_live.get("high52") else "N/A"
+            l52 = f"₹{q_live['low52']:,.2f}" if q_live.get("low52") else "N/A"
+            price_banner = f"{pdot} <b>CMP:</b> ₹{q_live['price']:,.2f} (<b>{q_live['pct']:+.2f}%</b>) | 52W: {l52} – {h52}\n\n"
+
+        live_items = fetch_live_stock_news_fallback(off_name)
         if live_items:
             analyzed = analyze_batch(client, live_items[:4])
             live_entries = []
             for idx_l, litem in enumerate(live_items[:4]):
                 an = analyzed.get(idx_l)
-                if not an:
-                    continue
-                dot = "🟢" if an.impact_score > 0 else ("🔴" if an.impact_score < 0 else "⚪")
-                live_entries.append(
-                    f"{dot} <b>{html.escape(an.headline_title)}</b>\n"
-                    f"📊 <b>Impact Score:</b> {an.impact_score:+d}/100\n"
-                    f"🕒 <b>News Time:</b> {html.escape(litem['published'])}\n"
-                    f"📝 <b>AI Summary:</b> {html.escape(an.summary_hinglish)}\n"
-                    f"🔗 <a href=\"{html.escape(litem['link'])}\">Source Link</a>"
-                )
+                if an:
+                    dot = "🟢" if an.impact_score > 0 else ("🔴" if an.impact_score < 0 else "⚪")
+                    live_entries.append(
+                        f"{dot} <b>{html.escape(an.headline_title)}</b>\n"
+                        f"📊 <b>Impact Score:</b> {an.impact_score:+d}/100\n"
+                        f"🕒 <b>News Time:</b> {html.escape(litem['published'])}\n"
+                        f"📝 <b>AI Summary:</b> {html.escape(an.summary_hinglish)}\n"
+                        f"🔗 <a href=\"{html.escape(litem['link'])}\">Source Link</a>"
+                    )
+                else:
+                    live_entries.append(
+                        f"📰 <b>{html.escape(litem['title'])}</b>\n"
+                        f"🕒 <b>News Time:</b> {html.escape(litem['published'])}\n"
+                        f"🔗 <a href=\"{html.escape(litem['link'])}\">Source Link</a>"
+                    )
             if live_entries:
                 footer_l = (
-                    "\n\n⚠️ <i>Warning: Yeh sirf latest news par based hai, SEBI-registered advice nahi.</i>"
+                    "\n\n⚠️ <i>Warning: Yeh sirf latest news & price data par based hai, SEBI-registered financial advice nahi.</i>"
                     if intent.intent_type == "buy_sell_query"
                     else ""
                 )
                 send_telegram_text(
                     chat_id,
-                    f"🔍 <b>Latest Live News: {html.escape(target_name)}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+                    f"🔍 <b>{html.escape(off_name)} ({html.escape(clean_sym)})</b>\n━━━━━━━━━━━━━━━━━━\n"
+                    + price_banner
                     + "\n\n".join(live_entries)
                     + footer_l,
                 )
