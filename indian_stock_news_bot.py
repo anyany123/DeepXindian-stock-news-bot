@@ -319,6 +319,7 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         ("watchlist_only", "INTEGER DEFAULT 0"),
         ("digest_enabled", "INTEGER DEFAULT 1"),
         ("morning_picks_optin", "INTEGER DEFAULT 0"),
+        ("only_top_picks", "INTEGER DEFAULT 0"),
     ):
         if cname not in existing_sub_cols:
             conn.execute(f"ALTER TABLE subscribers ADD COLUMN {cname} {cdef}")
@@ -342,6 +343,7 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             status TEXT DEFAULT 'OPEN',
             last_price REAL DEFAULT 0,
             pct_change REAL DEFAULT 0,
+            day_high_pct REAL DEFAULT 0,
             created_at INTEGER
         )
         """
@@ -361,6 +363,12 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
             """,
             (admin_id, now, DEFAULT_FLASH_SCORE),
         )
+    try:
+        ph_cols = {r[1] for r in conn.execute("PRAGMA table_info(stock_picks_history)").fetchall()}
+        if "day_high_pct" not in ph_cols:
+            conn.execute("ALTER TABLE stock_picks_history ADD COLUMN day_high_pct REAL DEFAULT 0")
+    except Exception:
+        pass
     conn.commit()
     return conn
 
@@ -422,7 +430,8 @@ def update_subscriber_prefs(
     conn: sqlite3.Connection, chat_id: str,
     instant_mode: str | None = None, min_instant_score: int | None = None,
     instant_cap: str | None = None, watchlist: str | None = None,
-    watchlist_only: int | None = None, digest_enabled: int | None = None,
+    watchlist_only: int | None = None,
+    only_top_picks: int | None = None, digest_enabled: int | None = None,
 ) -> None:
     with DB_LOCK:
         if instant_mode is not None:
@@ -724,11 +733,11 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
             [{"text": "🔍 Search Live Stock News & Fundamentals", "callback_data": "menu:stock_search"}],
             [
                 {"text": f"⭐ My Watchlist ({wl_count})", "callback_data": "menu:watchlist"},
-                {"text": "📰 Market Newspaper", "callback_data": "menu:digest_card"},
+                {"text": "🎯 Top 12 Picks", "callback_data": "menu:top_picks"},
             ],
             [
                 {"text": "🚀 Pro Tools (30+ Scanners)", "callback_data": "menu:pro_tools"},
-                {"text": "📊 Score Guide (65+)", "callback_data": "menu:score_guide"},
+                {"text": "📰 Market Newspaper", "callback_data": "menu:digest_card"},
             ],
             [
                 {"text": "⚙️ Settings / Reset", "callback_data": "menu:settings"},
@@ -771,6 +780,9 @@ def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
             ],
             [
                 {"text": wl_btn_text, "callback_data": wl_btn_cb},
+                {"text": "📊 Score Guide (65+)", "callback_data": "menu:score_guide"},
+            ],
+            [
                 {"text": "🔄 Reset Default", "callback_data": "pref:reset_ask"},
             ],
         ]
@@ -845,7 +857,10 @@ def send_pro_category_menu(chat_id: str, cat: str) -> None:
         ),
     }
     title, rows = menus.get(cat, menus["forensic"])
-    send_telegram_text(chat_id, f"{title}\nTap any scanner:", reply_markup={"inline_keyboard": rows})
+    rows_out = list(rows)
+    if not any("menu:pro_tools" in str(r) for r in rows_out):
+        rows_out.append([{"text": "⬅️ Back to Pro Hub", "callback_data": "menu:pro_tools"}])
+    send_telegram_text(chat_id, f"{title}\nTap any scanner:", reply_markup={"inline_keyboard": rows_out})
 
 
 def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id: str, tool: str) -> None:
@@ -1014,6 +1029,8 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
             chat_id,
             "🛡️ <b>WATCHLIST PORTFOLIO STRESS-TEST</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) + "\n\n⚠️ <i>Hamesha stop-loss aur position sizing maintain rakhein.</i>",
         )
+        return
+    send_telegram_text(chat_id, "ℹ️ Is category me abhi koi latest update ya news available nahi hai — jaise hi naya signal aayega, yahan update ho jayega!")
 
 
 # ---------------------------------------------------------------------------
@@ -1461,12 +1478,22 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
         return True
 
     if q == "reset_confirm":
-        update_subscriber_prefs(conn, chat_id, instant_mode="smart", min_instant_score=DEFAULT_FLASH_SCORE, instant_cap="all", watchlist="", watchlist_only=0, digest_enabled=1)
+        update_subscriber_prefs(conn, chat_id, instant_mode="smart", min_instant_score=DEFAULT_FLASH_SCORE, instant_cap="all", watchlist="", watchlist_only=0, only_top_picks=0, digest_enabled=1)
         send_telegram_text(chat_id, f"🔄 <b>Reset Complete!</b> Settings wapas <b>Default (Score {DEFAULT_FLASH_SCORE}+ Instant, All Caps, Newspaper ON)</b> par set ho gayi hain.")
         return True
 
     if q == "reset_cancel":
         send_telegram_text(chat_id, "✅ Reset cancel — aapki purani settings waise hi rahengi.")
+        return True
+
+    if q == "only_picks_yes":
+        update_subscriber_prefs(conn, chat_id, only_top_picks=1)
+        send_telegram_text(chat_id, "🎯 <b>Confirmed!</b> Ab aapko <b>sirf Daily Top 12 Picks</b> (8:50 AM & 4:00 PM Report) milenge — 65+ instant news alerts band kar diye gaye hain.")
+        return True
+
+    if q == "only_picks_no":
+        update_subscriber_prefs(conn, chat_id, only_top_picks=0)
+        send_telegram_text(chat_id, "🔔 <b>Confirmed!</b> Aapko Daily Top 12 Picks ke sath sabhi <b>65+ Impact</b> alerts bhi milte rahenge.")
         return True
 
     if q == "wl_only_yes":
@@ -1529,6 +1556,23 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
 
 
 def process_natural_user_message(client: genai.Client, conn: sqlite3.Connection, chat_id: str, raw_text: str) -> None:
+    if re.search(r"(sirf|only).*(top\s*1[02]|picks)", raw_text.lower()):
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Yes (Sirf Top 12 Picks)", "callback_data": "pref:only_picks_yes"},
+                    {"text": "❌ No (65+ Alerts Bhi Chahiye)", "callback_data": "pref:only_picks_no"},
+                ]
+            ]
+        }
+        send_telegram_text(
+            chat_id,
+            "🎯 <b>Sirf Daily Top 12 Picks Mode?</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "Agar aap chahte hain ki aapko <b>sirf</b> roz subah 8:50 AM ki Top 12 Picks & 4:00 PM Report mile "
+            "toh <b>Yes</b> dabayein, aur agar sabhi <b>65+ Impact</b> wale updates bhi chahte hain toh <b>No</b> dabayein:",
+            reply_markup=kb,
+        )
+        return
     if handle_pref_command(conn, chat_id, raw_text):
         return
 
@@ -1707,15 +1751,22 @@ def process_natural_user_message(client: genai.Client, conn: sqlite3.Connection,
                 send_telegram_text(chat_id, f"🔍 <b>{html.escape(off_name)} ({html.escape(clean_sym)})</b>\n━━━━━━━━━━━━━━━━━━\n" + price_banner + "\n\n".join(live_entries) + footer_l)
                 return
 
-        pref = get_subscriber_pref(conn, chat_id)
-        existing = parse_watchlist_entries(pref["watchlist"])
-        if clean_sym not in {s for _n, s in existing}:
-            existing.append((off_name, clean_sym))
-            update_subscriber_prefs(conn, chat_id, watchlist="; ".join(f"{n} ({s})" for n, s in existing))
-            wl_note = "⭐ Maine is stock ko aapki <b>Watchlist</b> me add kar diya hai — jaise hi iski koi news aayegi, aapko turant message mil jayega!"
-        else:
-            wl_note = "⭐ Yeh stock aapki <b>Watchlist</b> me saved hai — news aate hi turant alert mil jayega!"
-        send_telegram_text(chat_id, f"🔍 <b>{html.escape(off_name)} ({html.escape(clean_sym)})</b>\n━━━━━━━━━━━━━━━━━━\n{price_banner}Abhi koi live news ya upcoming event nahi mili.\n\n{wl_note}")
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Yes, Poori Jankari Do", "callback_data": f"stockinfo:yes|{clean_sym}|{off_name[:28]}"},
+                    {"text": "❌ No", "callback_data": f"stockinfo:no|{clean_sym}"},
+                ]
+            ]
+        }
+        send_telegram_text(
+            chat_id,
+            f"🔍 <b>{html.escape(off_name)} ({html.escape(clean_sym)})</b>\n━━━━━━━━━━━━━━━━━━\n"
+            f"Is stock ki abhi koi latest news nahi mili hai.\n\n"
+            f"Par agar aap chahein toh main search karke is stock ke baare me poori jankari "
+            f"(Company Work, Live/Last Price, 52W High/Low, PE vs Top 5 Competitors, Right Time to Invest & Target/SL) de sakta hoon?",
+            reply_markup=kb,
+        )
         return
 
     if not deduped:
@@ -1795,23 +1846,125 @@ def get_symbol_track_record(conn: sqlite3.Connection, symbol: str) -> tuple[int,
     return hits, sls
 
 
+
+MARKET_FACTS = [
+    "🏛️ <b>BSE Asia ka sabse purana stock exchange hai!</b> Iski shuruat 1875 me Mumbai me ek banyan tree ke niche hui thi.",
+    "📈 <b>Compounding ka Jadoo:</b> Agar aap sirf ₹10,000/month 15% CAGR par 20 saal invest karein, toh ₹24 lakh lagakar lagbhag <b>₹1.5 Crore+</b> ban sakte hain!",
+    "🐻 <b>Bull vs Bear Naam Kaise Pada?</b> Bull (saand) apne seengh upar ki taraf maarta hai (tezi), aur Bear (bhalu) apna panja niche ki taraf maarta hai (giravat).",
+    "💎 <b>MRF Share History:</b> MRF India ka sabse mehnga share hai — 1993 me iska price lagbhag ₹11 tha, jo baad me ₹1,30,000+ tak pahuncha!",
+    "⏳ <b>Time in Market > Timing the Market:</b> Nifty 50 me pichle 20 saal ke sirf top 10 best days miss karne se aapke total returns aadhe ho sakte hain.",
+    "🧠 <b>Warren Buffett Rule:</b> Apni 99% wealth Buffett ne 50 ki umar ke baad banayi — kyunki patience aur compounding ko waqt lagta hai.",
+    "🏦 <b>Nifty 50 Rebalance:</b> Nifty 50 hamesha same nahi rehta — har 6 mahine me weak companies bahar hoti hain aur strong growth leaders andar aate hain.",
+    "📊 <b>P/E Ratio Secret:</b> Sirf sasta P/E dekh kar share mat kharido; high growth aur zero-debt companies aksar higher P/E par bhi multibagger banti hain.",
+    "🛡️ <b>Stop-Loss Kyun Zaroori Hai?</b> Agar share 50% gire toh wapas entry price par aane ke liye use <b>100%</b> badhna padta hai!",
+    "💰 <b>Dividend Power:</b> ITC, Coal India aur ONGC jaisi companies har saal FD se zyada dividend yield de sakti hain, sath me capital growth bhi.",
+    "🌍 <b>FII vs DII Shift:</b> Pehle sirf FIIs Indian market chalate the, par ab har mahine ₹20,000+ Cr ki SIPs ke dam par DIIs aur retail investors market ko strong support dete hain.",
+    "🔍 <b>Promoter Buying Signal:</b> Jab company ka promoter khud open market se shares kharide, toh samjho unhe aane wale quarters par poora bharosa hai.",
+    "📉 <b>India VIX Rule:</b> Jab India VIX 20 ke paar jata hai toh market me dar (fear) badhta hai — aur history me aksar wahin se smart investors buying shuru karte hain.",
+    "🚀 <b>Infosys IPO Story:</b> 1993 me Infosys ka IPO ₹95 par aaya tha aur mushkil se subscribe hua tha — aaj usne hazaaron crorepati banaye hain!",
+    "🏭 <b>Operating Leverage:</b> Jab kisi manufacturing company ka capex poora ho jata hai aur factory 80%+ capacity par chalti hai, toh profit revenue se 2x tezi se badhta hai.",
+]
+
+
+def get_next_market_fact(conn: sqlite3.Connection) -> str:
+    raw_idx = get_state(conn, "last_fact_idx")
+    idx = (int(raw_idx) + 1) % len(MARKET_FACTS) if (raw_idx and raw_idx.isdigit()) else 0
+    set_state(conn, "last_fact_idx", str(idx))
+    return MARKET_FACTS[idx]
+
+
+def send_deep_stock_info_report(client: genai.Client | None, chat_id: str, sym: str, off_name: str) -> None:
+    q_live = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
+    fund = fetch_stock_fundamentals(sym)
+    price_line = f"₹{q_live['price']:,.2f} ({q_live['pct']:+.2f}%)" if q_live else "Unavailable"
+    h52 = f"₹{q_live['high52']:,.2f}" if (q_live and q_live.get("high52")) else "N/A"
+    l52 = f"₹{q_live['low52']:,.2f}" if (q_live and q_live.get("low52")) else "N/A"
+    pe_val = fund.get("pe") or "N/A"
+    eps_val = fund.get("eps") or "N/A"
+    prom_val = fund.get("promoter_pct") or "N/A"
+
+    ai_body = ""
+    if client is not None:
+        prompt = (
+            f"Company: {off_name} (NSE/BSE Symbol: {sym})\n"
+            f"Live/Last Price: {price_line} | 52W Range: {l52} - {h52}\n"
+            f"PE Ratio: {pe_val} | EPS: {eps_val} | Promoter Holding: {prom_val}\n\n"
+            "Write a clean, crisp Hinglish fundamental & investment analysis covering EXACTLY these sections:\n"
+            "1. **About Company:** 2-line summary of what business the company does.\n"
+            "2. **PE vs Top 5 Competitors:** Compare its PE ratio with 5 listed Indian sector competitors (Name: approx PE).\n"
+            "3. **Right Time to Invest? (Deep Fundamental Check):** Check valuation, debt, growth, margins & promoter strength.\n"
+            "4. **Action Plan:** If right time to invest, give Entry Price Band, Target, Stop-Loss (SL), and Timeframe. If not right time, clearly state why & safer wait zone.\n"
+            "Format with bold headings and bullets, HTML-safe (no markdown tables, no # headings)."
+        )
+        for mname in (GEMINI_MODEL, FALLBACK_MODEL):
+            try:
+                resp = client.models.generate_content(model=mname, contents=prompt)
+                if resp.text:
+                    ai_body = resp.text.strip()
+                    break
+            except Exception as exc:
+                logger.warning("Deep stock info failed on %s: %s", mname, exc)
+
+    if not ai_body:
+        tgt, sl = compute_target_sl(q_live["price"], 45) if q_live else ("N/A", "N/A")
+        ai_body = (
+            f"• <b>PE:</b> {pe_val} | <b>EPS:</b> {eps_val} | <b>Promoter:</b> {prom_val}\n"
+            f"• <b>Reference Levels:</b> Target {tgt} | SL {sl} (1–3 Months)"
+        )
+    else:
+        ai_body = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", ai_body)
+
+    header = (
+        f"🏢 <b>{html.escape(off_name)} ({html.escape(sym)}) — DEEP RESEARCH</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"💰 <b>Price:</b> {price_line}\n"
+        f"📊 <b>52W Range:</b> {l52} – {h52} | <b>PE:</b> {pe_val}\n\n"
+    )
+    footer = "\n\n⚠️ <i>Warning: Yeh sirf live data aur fundamental research par based hai, SEBI-registered financial advice nahi. Trade karne se pehle apne advisor se salah lein.</i>"
+    send_telegram_text(chat_id, (header + ai_body)[:3800] + footer)
+
+
+def register_bot_commands() -> None:
+    cmds = [
+        {"command": "menu", "description": "Main Menu (Watchlist, Top 12 Picks, Newspaper)"},
+        {"command": "start", "description": "Bot Shuru Karein"},
+        {"command": "alert", "description": "All Alerts ON (65+ & Watchlist)"},
+        {"command": "news", "description": "Market Newspaper"},
+        {"command": "settings", "description": "Alert Settings & Score Guide"},
+        {"command": "stop", "description": "Alerts Band Karein"},
+    ]
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setMyCommands",
+            json={"commands": cmds},
+            timeout=10,
+        )
+    except Exception as exc:
+        logger.warning("setMyCommands failed: %s", exc)
+
+
 def refresh_open_picks_performance(conn: sqlite3.Connection) -> None:
-    """Updates live/closing price and status for recent open picks."""
+    """Updates live/closing price, day_high_pct, and status for recent open picks."""
     cutoff = int(time.time()) - (35 * 86400)
     with DB_LOCK:
         rows = conn.execute(
-            "SELECT id, symbol, entry_price, target_price, sl_price, status FROM stock_picks_history WHERE created_at >= ? AND status NOT IN ('TARGET_HIT', 'SL_HIT')",
+            "SELECT id, symbol, entry_price, target_price, sl_price, status, COALESCE(day_high_pct, 0) FROM stock_picks_history WHERE created_at >= ? AND status NOT IN ('TARGET_HIT', 'SL_HIT')",
             (cutoff,),
         ).fetchall()
-    for pid, sym, entry, tgt, sl, _st in rows:
+    for pid, sym, entry, tgt, sl, _st, old_high_pct in rows:
         q = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
         if not q:
             continue
+        eval_price = q.get("day_high") or q["price"]
         new_st, pct = evaluate_pick_status(entry, tgt, sl, q["price"])
+        high_pct = ((float(eval_price) - entry) / entry * 100.0) if entry > 0 else pct
+        if eval_price >= tgt:
+            new_st = "TARGET_HIT"
+        best_high_pct = max(float(old_high_pct or 0.0), high_pct, pct)
         with DB_LOCK:
             conn.execute(
-                "UPDATE stock_picks_history SET status = ?, last_price = ?, pct_change = ? WHERE id = ?",
-                (new_st, q["price"], pct, pid),
+                "UPDATE stock_picks_history SET status = ?, last_price = ?, pct_change = ?, day_high_pct = ? WHERE id = ?",
+                (new_st, q["price"], pct, best_high_pct, pid),
             )
             conn.commit()
 
@@ -2039,6 +2192,74 @@ def send_compare_last_list(conn: sqlite3.Connection, chat_id: str) -> None:
     send_telegram_text(chat_id, f"📊 <b>LIVE COMPARE vs {html.escape(pdate)} LIST</b>\n━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(lines)[:3800])
 
 
+
+def send_daily_4pm_picks_report(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
+    refresh_open_picks_performance(conn)
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    with DB_LOCK:
+        rows = conn.execute(
+            "SELECT symbol, horizon_type, entry_price, target_price, last_price, pct_change, COALESCE(day_high_pct, pct_change), status FROM stock_picks_history WHERE pick_date = ?",
+            (today_str,),
+        ).fetchall()
+    if not rows:
+        if chat_id:
+            send_telegram_text(chat_id, f"📊 Aaj ({today_str}) ke liye koi morning picks record nahi mili.")
+        return
+
+    lines = []
+    for sym, htype, entry, tgt, last_p, pct, high_pct, st in rows:
+        tgt_pct = ((tgt - entry) / entry * 100.0) if entry > 0 else 0.0
+        if st == "TARGET_HIT":
+            extra = f" | 🎯 Target: +{tgt_pct:.1f}% • 🚀 Day High: <b>+{max(high_pct, pct):.1f}%</b>"
+            if high_pct > tgt_pct:
+                extra += f" (Target se +{high_pct - tgt_pct:.1f}% upar!)"
+        else:
+            extra = ""
+        lines.append(
+            f"• <b>{html.escape(sym)}</b> ({htype}): ₹{entry:,.2f} → ₹{last_p:,.2f} (<b>{pct:+.2f}%</b>) • <b>{status_badge(st)}</b>{extra}"
+        )
+
+    msg = (
+        f"🌆 <b>4:00 PM MARKET CLOSE — TODAY'S PICKS REPORT ({today_str})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines)[:3500] +
+        "\n\n⚠️ <i>Warning: Yeh sirf live market performance tracking hai, SEBI advice nahi.</i>"
+    )
+    if chat_id:
+        send_telegram_text(chat_id, msg)
+    elif subs:
+        broadcast_to_subscribers(conn, subs, msg)
+
+
+def send_weekly_performance_report(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
+    refresh_open_picks_performance(conn)
+    cutoff = int(time.time()) - (7 * 86400)
+    with DB_LOCK:
+        rows = conn.execute(
+            "SELECT symbol, horizon_type, pct_change, status FROM stock_picks_history WHERE created_at >= ?",
+            (cutoff,),
+        ).fetchall()
+    if not rows:
+        return
+    t_hits = [r for r in rows if r[3] == "TARGET_HIT"]
+    near_t = [r for r in rows if r[3] == "NEAR_TARGET"]
+    sl_hits = [r for r in rows if r[3] == "SL_HIT"]
+    top_lines = [
+        f"• <b>{html.escape(r[0])}</b> ({r[1]}): {r[2]:+.2f}% — {status_badge(r[3])}"
+        for r in sorted(rows, key=lambda x: x[2], reverse=True)[:10]
+    ]
+    msg = (
+        f"📅 <b>WEEKLY PERFORMANCE REPORT (Last 7 Days)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• Total Picks: <b>{len(rows)}</b>\n"
+        f"• 💥 <b>BOOM (Target Hit):</b> {len(t_hits)} | 🎯 <b>Near Target:</b> {len(near_t)} | 🛑 <b>SL Hit:</b> {len(sl_hits)}\n\n"
+        + "\n".join(top_lines)
+    )
+    if chat_id:
+        send_telegram_text(chat_id, msg)
+    elif subs:
+        broadcast_to_subscribers(conn, subs, msg)
+
+
 def send_monthly_performance_report(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
     refresh_open_picks_performance(conn)
     month_prefix = datetime.now(IST).strftime("%Y-%m")
@@ -2128,7 +2349,7 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                         conn.execute("UPDATE subscribers SET morning_picks_optin = 1 WHERE chat_id = ?", (chat_id,))
                         conn.commit()
                     send_telegram_text(chat_id, "🌅 <b>Done!</b> Kal subah <b>8:30 AM IST</b> par aapko freshly updated Top 10–12 Stock Picks mil jayenge.")
-                elif cb_data.startswith("pro:") and client is not None:
+                elif cb_data.startswith("pro:"):
                     run_pro_tool_action(client, conn, chat_id, cb_data.replace("pro:", ""))
                 elif cb_data == "menu:stock_search":
                     send_telegram_text(chat_id, "🔍 <b>Kis Stock ki News & Fundamentals Chahiye?</b>\n\nBas us stock ka naam likh kar bhej dein (jaise: <i>Reliance</i>, <i>Dreamfolks</i>, <i>Tata Steel</i>) — CMP, PE, EPS, Target/SL aur sabhi live news aa jayengi!")
@@ -2142,6 +2363,26 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                         f"• 🟢 <b>+75 to +100:</b> 1–2 Days me Tezi\n• 🟢 <b>+50 to +74:</b> 1 Month ke andar Tezi\n• 🟢 <b>+25 to +49:</b> 1–2 Months me Tezi\n• 🟢 <b>+1 to +24:</b> Long-Term Gain (MoU capped at +25)\n• 🔴 <b>-1 to -100:</b> Negative Side (Red Flags: -75 to -100)\n\n"
                         f"🛡️ <b>Default {DEFAULT_FLASH_SCORE}+ Kyun?</b> Taaki aapka phone spam na ho aur sirf high-conviction moves turant aayein (baaki sab 8:30 PM Stock Newspaper me).",
                     )
+                elif cb_data == "menu:top_picks":
+                    now_ist = datetime.now(IST)
+                    if is_market_open_day(now_ist):
+                        send_top_10_12_picks_to_user(conn, chat_id)
+                    else:
+                        fact = get_next_market_fact(conn)
+                        send_telegram_text(
+                            chat_id,
+                            f"🏖️ <b>Market Off — Happy Holiday!</b>\n━━━━━━━━━━━━━━━━━━\n"
+                            f"💡 <b>Stock Market Fact:</b>\n{fact}\n\n"
+                            f"⏰ <i>Market open hote hi subah 8:50 AM IST par aapko Top 12 Picks mil jayenge!</i>",
+                        )
+                elif cb_data.startswith("stockinfo:yes|"):
+                    parts = cb_data.split("|")
+                    sym = parts[1] if len(parts) > 1 else ""
+                    oname = parts[2] if len(parts) > 2 else sym
+                    if sym:
+                        send_deep_stock_info_report(client, chat_id, sym, oname)
+                elif cb_data.startswith("stockinfo:no"):
+                    send_telegram_text(chat_id, "👍 Thik hai! Jab chahein kisi bhi stock ka naam likh kar poochh sakte hain.")
                 elif cb_data == "menu:settings":
                     send_settings_menu(conn, chat_id)
                 elif cb_data == "menu:market":
@@ -2178,7 +2419,7 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
         if text.startswith("/stop") or text.startswith("/unsubscribe"):
             remove_subscriber(conn, chat_id)
             send_telegram_text(chat_id, "❌ <b>Unsubscribed!</b> Dobara shuru karne ke liye /start bhejein.")
-        elif text.startswith("/start") or text.startswith("/subscribe"):
+        elif text.startswith("/start") or text.startswith("/subscribe") or text.startswith("/menu"):
             if not is_blocked_user(conn, chat_id):
                 add_subscriber(conn, chat_id, username, first_name)
                 send_main_dashboard(conn, chat_id)
@@ -2443,6 +2684,8 @@ def matches_watchlist(watchlist_str: str, analysis: NewsAnalysis) -> bool:
 
 
 def should_send_instant_to_user(sub: dict, analysis: NewsAnalysis) -> bool:
+    if sub.get("only_top_picks"):
+        return False
     abs_score = abs(analysis.impact_score)
     if abs_score < DIGEST_MIN_ABS_SCORE and not analysis.is_red_flag:
         return False
@@ -2506,40 +2749,32 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         send_digest_summary_card(conn, subs=subs)
         set_state(conn, "last_nightly_digest_date", today_str)
 
-    # 4. 9:30 PM IST Top 10-12 Picks (Mon-Fri, Sunday Combined, Holiday Notice)
-    if 2128 <= hhmm <= 2145 and get_state(conn, "last_930pm_picks_date") != today_str:
-        tomorrow_ist = now_ist + timedelta(days=1)
-        wd = now_ist.weekday()  # Mon=0 .. Sat=5, Sun=6
-        if wd == 5:
-            # Saturday: market closed, collect news for Sunday evening
-            pass
-        elif wd in (0, 1, 2, 3, 4) and tomorrow_ist.strftime("%Y-%m-%d") in MARKET_HOLIDAYS:
-            # Tomorrow is a market holiday -> schedule combined morning 8:30 AM list on next open day
-            notice = (
-                "📅 <b>MARKET HOLIDAY NOTICE (9:30 PM)</b>\n━━━━━━━━━━━━━━━━━━\n"
-                "Kal Market Holiday hone ke karan aaj ki Top 10–12 Stock Picks aapko agle market khulne wale din subah <b>8:30 AM IST</b> par dono din ki combined news ke sath milengi!"
-            )
-            send_930pm_picks_prompt(conn, subs, custom_msg=notice)
-            set_state(conn, "pending_holiday_morning_picks", "1")
+    # 4. 8:50 AM IST Auto Top 12 Picks (Market Open Days) OR Holiday/Weekend Market Fact
+    if 848 <= hhmm <= 859 and get_state(conn, "last_850am_picks_date") != today_str:
+        if is_market_open_day(now_ist):
+            lb_hours = 60 if now_ist.weekday() == 0 else 36
+            for s in subs:
+                send_top_10_12_picks_to_user(conn, s["chat_id"], lookback_hours=lb_hours)
         else:
-            # Mon-Fri (when tomorrow is open) or Sunday evening combined Sat+Sun list
-            send_930pm_picks_prompt(conn, subs)
-        set_state(conn, "last_930pm_picks_date", today_str)
+            fact = get_next_market_fact(conn)
+            holiday_msg = (
+                f"🏖️ <b>Market Off — Happy Holiday! ({now_ist.strftime('%d %b %Y')})</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"💡 <b>Aaj ka Stock Market Fact:</b>\n{fact}\n\n"
+                f"⏰ <i>Market open hote hi subah 8:50 AM IST par aapko fresh Top 12 Picks mil jayenge!</i>"
+            )
+            broadcast_to_subscribers(conn, subs, holiday_msg)
+        set_state(conn, "last_850am_picks_date", today_str)
 
-    # 5. 8:30 AM IST Updated / Post-Holiday Picks for opted-in users (or everyone if holiday backlog)
-    if 828 <= hhmm <= 842 and is_market_open_day(now_ist) and get_state(conn, "last_830am_picks_date") != today_str:
-        holiday_flag = get_state(conn, "pending_holiday_morning_picks") == "1"
-        with DB_LOCK:
-            optin_rows = conn.execute("SELECT chat_id FROM subscribers WHERE morning_picks_optin = 1").fetchall()
-        target_ids = [s["chat_id"] for s in subs] if holiday_flag else [r[0] for r in optin_rows]
-        for cid in target_ids:
-            send_top_10_12_picks_to_user(conn, cid, lookback_hours=60 if holiday_flag else 24)
-        if holiday_flag:
-            set_state(conn, "pending_holiday_morning_picks", "0")
-        with DB_LOCK:
-            conn.execute("UPDATE subscribers SET morning_picks_optin = 0")
-            conn.commit()
-        set_state(conn, "last_830am_picks_date", today_str)
+    # 5. 4:00 PM IST Today's Morning Picks Performance Report (Market Open Days)
+    if 1600 <= hhmm <= 1615 and is_market_open_day(now_ist) and get_state(conn, "last_4pm_report_date") != today_str:
+        send_daily_4pm_picks_report(conn, subs=subs)
+        set_state(conn, "last_4pm_report_date", today_str)
+
+    # 5b. Friday Weekly Performance Report (4:12 PM IST)
+    if now_ist.weekday() == 4 and 1610 <= hhmm <= 1625 and is_market_open_day(now_ist) and get_state(conn, "last_weekly_report_date") != today_str:
+        send_weekly_performance_report(conn, subs=subs)
+        set_state(conn, "last_weekly_report_date", today_str)
 
     # 6. Monthly Expiry Performance Report (Last Thursday of Month at 4:35 PM IST)
     next_week = now_ist + timedelta(days=7)
@@ -2645,6 +2880,7 @@ def main() -> None:
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     conn = init_db(DB_PATH)
+    register_bot_commands()
 
     if args.once:
         sync_telegram_subscribers(conn, client)
