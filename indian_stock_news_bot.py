@@ -648,12 +648,32 @@ def resolve_indian_stock_via_yahoo(query: str) -> tuple[str, str, str] | None:
 # Telegram Messaging & Main Dashboard
 # ---------------------------------------------------------------------------
 
+def safe_join_lines(items: list[str], sep: str = "\n\n", max_len: int = 3600) -> str:
+    out: list[str] = []
+    cur = 0
+    for item in items:
+        add_len = len(item) + (len(sep) if out else 0)
+        if cur + add_len > max_len:
+            break
+        out.append(item)
+        cur += add_len
+    return sep.join(out)
+
+
 def send_telegram_text(chat_id: str, text: str, reply_markup: dict | None = None) -> int:
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload: dict = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    clean_text = text if len(text) <= 4000 else text[:3950].rsplit("\n", 1)[0]
+    payload: dict = {"chat_id": chat_id, "text": clean_text, "parse_mode": "HTML", "disable_web_page_preview": True}
     if reply_markup:
         payload["reply_markup"] = reply_markup
     resp = requests.post(url, json=payload, timeout=15)
+    if resp.status_code == 400:
+        logger.warning("Telegram HTML 400 for %s: %s — retrying plain text", chat_id, resp.text[:200])
+        plain = re.sub(r"<[^>]+>", "", text)[:4000]
+        payload_plain: dict = {"chat_id": chat_id, "text": plain, "disable_web_page_preview": True}
+        if reply_markup:
+            payload_plain["reply_markup"] = reply_markup
+        resp = requests.post(url, json=payload_plain, timeout=15)
     return resp.status_code
 
 
@@ -930,13 +950,18 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
                 r.raise_for_status()
                 live_entries = feedparser.parse(r.content).entries[:5]
                 if live_entries:
-                    live_lines = [
-                        f"• <a href=\"{html.escape(e.get('link', ''))}\"><b>{html.escape(e.get('title', '').strip())}</b></a>\n   🕒 {html.escape(format_published_ist(e))}"
-                        for e in live_entries if e.get("title")
-                    ]
+                    live_lines = []
+                    for e in live_entries[:5]:
+                        raw_t = (e.get("title") or "").strip()
+                        if not raw_t:
+                            continue
+                        short_t = raw_t[:115].rstrip(" ,.;-") + ("..." if len(raw_t) > 115 else "")
+                        live_lines.append(
+                            f"• <a href=\"{html.escape(e.get('link', ''))}\"><b>{html.escape(short_t)}</b></a> (🕒 {html.escape(format_published_ist(e))})"
+                        )
                     send_telegram_text(
                         chat_id,
-                        f"{title} (Live Market Scan)\n━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(live_lines)[:3800],
+                        f"{title} (Live Market Scan)\n━━━━━━━━━━━━━━━━━━\n\n" + safe_join_lines(live_lines, max_len=3600),
                     )
                     return
             except Exception as exc:
@@ -944,13 +969,14 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
             send_telegram_text(chat_id, f"{title}\n\nAbhi is scanner me koi fresh news nahi mili — thodi der me dobara check karein.")
             return
         lines = []
-        for cname, ticker, mcap, score, htitle, summ, link, pub_ist, cts in matched[:10]:
+        for cname, ticker, mcap, score, htitle, summ, link, pub_ist, cts in matched[:6]:
             dot = "🟢" if score >= 0 else "🔴"
-            p_str = pub_ist or datetime.fromtimestamp(cts, tz=timezone.utc).astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+            s_clean = (summ or "").strip()
+            short_summ = s_clean[:105].rstrip(" ,.;") + ("..." if len(s_clean) > 105 else "")
             lines.append(
-                f"{dot} <b>{html.escape(htitle)}</b> — <a href=\"{html.escape(link)}\"><b>{html.escape(cname)}</b></a> ({html.escape(ticker)} • {score:+d} • 🕒 {html.escape(p_str)})\n   <i>{html.escape(summ)}</i>"
+                f"{dot} <a href=\"{html.escape(link)}\"><b>{html.escape(cname)}</b></a> ({html.escape(ticker)} • {score:+d}) — <b>{html.escape(htitle)}</b>\n   <i>{html.escape(short_summ)}</i>"
             )
-        send_telegram_text(chat_id, f"{title} ({len(matched)} Found)\n━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(lines)[:3800])
+        send_telegram_text(chat_id, f"{title} ({len(matched)} Found)\n━━━━━━━━━━━━━━━━━━\n\n" + safe_join_lines(lines, max_len=3600))
         return
 
     if tool == "small_gems":
