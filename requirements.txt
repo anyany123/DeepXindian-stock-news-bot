@@ -2,3 +2,5 @@ google-genai
 feedparser
 requests
 pydantic
+pypdf
+gTTS
