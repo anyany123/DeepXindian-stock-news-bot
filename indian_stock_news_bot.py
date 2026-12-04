@@ -99,7 +99,7 @@ FEEDS: list[dict[str, str]] = [
     {"name": "Moneycontrol Stocks (Live)", "url": "https://news.google.com/rss/search?q=site:moneycontrol.com+stocks+OR+markets+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
     {"name": "Zee Business (Live)", "url": "https://news.google.com/rss/search?q=site:zeebiz.com+stock+OR+market+OR+company+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
     {"name": "CNBC-TV18 Markets (Live)", "url": "https://news.google.com/rss/search?q=site:cnbctv18.com+market+OR+stock+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
-    {"name": "Business Standard Markets", "url": "https://www.business-standard.com/rss/markets-106.rss", "kind": "news"},
+    {"name": "Business Standard Markets", "url": "https://news.google.com/rss/search?q=site:business-standard.com+stocks+OR+markets+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
     {"name": "Economic Times Stocks", "url": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms", "kind": "news"},
     {"name": "Livemint Markets", "url": "https://www.livemint.com/rss/markets", "kind": "news"},
     {"name": "Global Markets & Fed", "url": "https://news.google.com/rss/search?q=(Fed+OR+tariff+OR+OPEC+OR+crude+OR+USFDA+OR+MSCI)+stock+market+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "policy"},
@@ -3377,17 +3377,23 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
     if get_state(conn, "last_db_cleanup") != today_clean:
         now_ep = int(time.time())
         with DB_LOCK:
-            conn.execute("DELETE FROM seen_items WHERE seen_at < ?", (now_ep - 7 * 86400,))
-            conn.execute("DELETE FROM digest_queue WHERE created_at < ?", (now_ep - 10 * 86400,))
-            conn.execute("DELETE FROM sent_event_fingerprints WHERE created_at < ?", (now_ep - 7 * 86400,))
-            conn.execute("DELETE FROM upcoming_events WHERE created_at < ?", (now_ep - 14 * 86400,))
+            for q_sql, cut_ts in (
+                ("DELETE FROM seen_items WHERE created_at < ?", now_ep - 7 * 86400),
+                ("DELETE FROM digest_queue WHERE created_at < ?", now_ep - 10 * 86400),
+                ("DELETE FROM sent_event_fingerprints WHERE created_at < ?", now_ep - 7 * 86400),
+                ("DELETE FROM upcoming_events WHERE created_at < ?", now_ep - 14 * 86400),
+            ):
+                try:
+                    conn.execute(q_sql, (cut_ts,))
+                except Exception:
+                    pass
             conn.commit()
         set_state(conn, "last_db_cleanup", today_clean)
 
     logger.info("Scanning %d official feeds in parallel...", len(FEEDS))
     pending_items: list[tuple[str, dict[str, str]]] = []
     feed_results: list[tuple[str, list[dict[str, str]]]] = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         fut_map = {pool.submit(fetch_feed_entries, fc): fc["name"] for fc in FEEDS}
         for fut in as_completed(fut_map):
             fname = fut_map[fut]
