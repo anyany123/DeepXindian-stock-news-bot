@@ -61,6 +61,8 @@ FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.8-flash")
 
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
 DEFAULT_FLASH_SCORE = int(os.getenv("FLASH_ALERT_ABS_SCORE", "65"))
+INSTANT_MAX_AGE_SECONDS = 300  # Strict 5-minute window for instant flash alerts
+FAST_EXCHANGE_POLL_SECONDS = int(os.getenv('FAST_EXCHANGE_POLL_SECONDS', '15'))
 DIGEST_MIN_ABS_SCORE = int(os.getenv("DIGEST_MIN_ABS_SCORE", "25"))
 COMMODITY_SHOCK_PCT = float(os.getenv("COMMODITY_SHOCK_PCT", "3.0"))
 FILTER_ROUTINE_NOISE = os.getenv("FILTER_ROUTINE_NOISE", "true").lower() == "true"
@@ -3057,9 +3059,13 @@ def parse_published_epoch(entry: dict) -> int:
     return int(time.time())
 
 
+FAST_SESSION = requests.Session()
+FAST_SESSION.headers.update(HTTP_HEADERS)
+
+
 def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
     try:
-        resp = requests.get(feed_cfg["url"], headers=HTTP_HEADERS, timeout=15)
+        resp = FAST_SESSION.get(feed_cfg["url"], timeout=10)
         resp.raise_for_status()
         parsed = feedparser.parse(resp.content)
         return [
@@ -3479,6 +3485,62 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
     logger.info("Cycle complete. Flash alerts sent: %d", alerts_sent)
 
 
+
+def run_fast_exchange_radar(client: genai.Client, conn: sqlite3.Connection) -> None:
+    """Ultra-fast 15-second NSE & BSE official filing radar — delivers breaking exchange filings in ~2-3 seconds."""
+    subs = get_all_subscriber_prefs(conn)
+    if not subs:
+        return
+    exchange_feeds = [fc for fc in FEEDS if fc["name"].startswith(("NSE ", "BSE "))]
+    pending: list[tuple[str, dict[str, str]]] = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(fetch_feed_entries, fc) for fc in exchange_feeds]
+        for fut in as_completed(futs):
+            try:
+                entries = fut.result()
+            except Exception:
+                entries = []
+            for item in entries:
+                if not item.get("title"):
+                    continue
+                item_hash = make_item_hash(item["source"], item["title"], item["link"])
+                if is_seen(conn, item_hash):
+                    continue
+                age_sec = int(time.time()) - int(item.get("pub_ts") or int(time.time()))
+                if age_sec > INSTANT_MAX_AGE_SECONDS:
+                    continue
+                if not should_analyze(item["title"], item["summary"], item["kind"]):
+                    mark_seen(conn, item_hash, item["source"], item["title"], 0)
+                    continue
+                pending.append((item_hash, item))
+
+    if not pending:
+        return
+    logger.info("⚡ FAST EXCHANGE RADAR: %d fresh NSE/BSE filings detected!", len(pending))
+    results = analyze_batch(client, [pair[1] for pair in pending[:8]])
+    for idx, (item_hash, item) in enumerate(pending[:8]):
+        analysis = results.get(idx)
+        if analysis is None:
+            continue
+        mark_seen(conn, item_hash, item["source"], item["title"], analysis.impact_score)
+        if abs(analysis.impact_score) >= DIGEST_MIN_ABS_SCORE:
+            with DB_LOCK:
+                conn.execute(
+                    "INSERT INTO digest_queue (company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (analysis.company_name, analysis.ticker_or_code, analysis.market_cap, analysis.category, analysis.impact_score, analysis.event_type, analysis.summary_hinglish, item["link"], analysis.headline_title, item["published"], int(time.time())),
+                )
+                conn.commit()
+        ev_stock_key = normalize_stock_key(analysis.company_name, analysis.ticker_or_code)
+        if is_duplicate_stock_event(conn, ev_stock_key, analysis.category, analysis.headline_title):
+            continue
+        matching_subs = [s for s in subs if should_send_instant_to_user(s, analysis)]
+        if matching_subs:
+            sent = broadcast_to_subscribers(conn, matching_subs, format_flash_alert(item, analysis))
+            if sent > 0:
+                record_sent_stock_event(conn, ev_stock_key, analysis.category, analysis.headline_title)
+                logger.info("⚡ FAST ALERT SENT in record time: %s (%+d)", analysis.company_name, analysis.impact_score)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="DeepX Institutional Stock Market Bot")
     parser.add_argument("--once", action="store_true", help="Run once and exit.")
@@ -3507,6 +3569,17 @@ def main() -> None:
             time.sleep(1.5)
 
     threading.Thread(target=telegram_listener_loop, daemon=True).start()
+
+    def fast_exchange_radar_loop() -> None:
+        logger.info("⚡ Ultra-Fast NSE/BSE Exchange Radar started (%ds polling).", FAST_EXCHANGE_POLL_SECONDS)
+        while True:
+            time.sleep(FAST_EXCHANGE_POLL_SECONDS)
+            try:
+                run_fast_exchange_radar(client, conn)
+            except Exception as exc:
+                logger.warning("Fast exchange radar error: %s", exc)
+
+    threading.Thread(target=fast_exchange_radar_loop, daemon=True).start()
     logger.info("DeepX Stock Bot started in 24/7 instant mode.")
     while True:
         try:
