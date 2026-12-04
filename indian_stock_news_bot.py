@@ -1692,7 +1692,7 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
     }
     if tool in keyword_map:
         title, regex, sign_filter = keyword_map[tool]
-        cutoff = int(time.time()) - (48 * 3600)
+        cutoff = int(time.time()) - (24 * 3600)
         with DB_LOCK:
             rows = conn.execute(
                 "SELECT company_name, ticker, market_cap, score, headline_title, summary_hinglish, link, published_ist, created_at FROM digest_queue WHERE created_at >= ? ORDER BY ABS(score) DESC",
@@ -1732,13 +1732,12 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
             }
             q_str = live_queries.get(tool, "India stock market breaking news")
             try:
-                r = requests.get(
-                    f"https://news.google.com/rss/search?q={quote_plus(q_str)}&hl=en-IN&gl=IN&ceid=IN:en",
-                    headers=HTTP_HEADERS,
+                r = FAST_SESSION.get(
+                    f"https://news.google.com/rss/search?q={quote_plus(q_str + ' when:1d')}&hl=en-IN&gl=IN&ceid=IN:en",
                     timeout=10,
                 )
                 r.raise_for_status()
-                live_entries = feedparser.parse(r.content).entries[:5]
+                live_entries = filter_fresh_24h_entries(feedparser.parse(r.content).entries)[:5]
                 if live_entries:
                     live_lines = []
                     for e in live_entries[:5]:
@@ -1976,15 +1975,18 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
         }
         ttl, qs = q_map[tool]
         try:
-            r = FAST_SESSION.get(f"https://news.google.com/rss/search?q={quote_plus(qs)}&hl=en-IN&gl=IN&ceid=IN:en", timeout=8)
-            entries = feedparser.parse(r.content).entries[:5] if r.status_code == 200 else []
+            r = FAST_SESSION.get(f"https://news.google.com/rss/search?q={quote_plus(qs + ' when:1d')}&hl=en-IN&gl=IN&ceid=IN:en", timeout=8)
+            entries = filter_fresh_24h_entries(feedparser.parse(r.content).entries)[:5] if r.status_code == 200 else []
         except Exception:
             entries = []
         if entries:
-            lines = [f"• <a href=\"{html.escape(e.get('link',''))}\"><b>{html.escape(e.get('title','')[:115])}</b></a>" for e in entries if e.get("title")]
-            send_telegram_text(chat_id, f"{ttl}\n━━━━━━━━━━━━━━━━━━\n\n" + safe_join_lines(lines, max_len=3500))
+            lines = [
+                f"• <a href=\"{html.escape(e.get('link',''))}\"><b>{html.escape(e.get('title','')[:110])}</b></a>\n   🕒 {html.escape(format_published_ist(e))}"
+                for e in entries if e.get("title")
+            ]
+            send_telegram_text(chat_id, f"{ttl} (Last 24h)\n━━━━━━━━━━━━━━━━━━\n\n" + safe_join_lines(lines, max_len=3500))
         else:
-            send_telegram_text(chat_id, f"{ttl}\n\nAbhi koi fresh update nahi mila — thodi der me check karein.")
+            send_telegram_text(chat_id, f"{ttl}\n\nAaj (pichle 24 ghante me) is category me koi fresh news/update nahi aaya hai.")
         return
     if tool == "watchlist_shield":
         track_feature_hit(conn, "pro:watchlist_shield")
@@ -3316,7 +3318,7 @@ def send_universal_company_briefing(client: genai.Client | None, chat_id: str, u
     for q_suffix in ("India stock OR IPO OR NSE OR BSE OR SEBI", "AMC OR mutual fund OR financials OR news"):
         try:
             r = requests.get(
-                f"https://news.google.com/rss/search?q={quote_plus(f'{user_query} {q_suffix}')}&hl=en-IN&gl=IN&ceid=IN:en",
+                f"https://news.google.com/rss/search?q={quote_plus(f'{user_query} {q_suffix} when:1d')}&hl=en-IN&gl=IN&ceid=IN:en",
                 headers=HTTP_HEADERS,
                 timeout=8,
             )
@@ -3744,6 +3746,17 @@ def parse_published_epoch(entry: dict) -> int:
             except Exception:
                 continue
     return int(time.time())
+
+
+def filter_fresh_24h_entries(entries: list, max_age_sec: int = 86400) -> list:
+    """Strictly keeps ONLY entries published within the last 24 hours (rejects old articles)."""
+    now_ep = int(time.time())
+    fresh = []
+    for e in entries:
+        ts = parse_published_epoch(e)
+        if 0 <= (now_ep - ts) <= max_age_sec:
+            fresh.append(e)
+    return fresh
 
 
 FAST_SESSION = requests.Session()
