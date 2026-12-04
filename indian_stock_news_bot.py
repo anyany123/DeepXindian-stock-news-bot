@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import difflib
 import hashlib
 import html
 import logging
@@ -30,6 +31,7 @@ import os
 import re
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -352,6 +354,17 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS user_pick_receipts (chat_id TEXT, pick_date TEXT, PRIMARY KEY (chat_id, pick_date))"
     )
     conn.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sent_event_fingerprints (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            stock_key TEXT,
+            category TEXT,
+            headline_norm TEXT,
+            created_at INTEGER
+        )
+        """
+    )
 
     now = int(time.time())
     for admin_id in ADMIN_CHAT_IDS:
@@ -582,11 +595,287 @@ def fetch_stock_fundamentals(symbol: str) -> dict:
             out["promoter_pct"] = mh.get("insidersPercentHeld", {}).get("fmt")
             out["inst_pct"] = mh.get("institutionsPercentHeld", {}).get("fmt")
             out["target_mean"] = fd.get("targetMeanPrice", {}).get("fmt")
+            out["roe"] = fd.get("returnOnEquity", {}).get("fmt")
+            out["de_ratio"] = fd.get("debtToEquity", {}).get("fmt")
+            out["rev_growth"] = fd.get("revenueGrowth", {}).get("fmt")
+            out["margins"] = fd.get("profitMargins", {}).get("fmt")
             if any(out.values()):
                 return out
         except Exception:
             continue
     return out
+
+
+
+def is_duplicate_stock_event(conn: sqlite3.Connection, stock_key: str, category: str, headline: str) -> bool:
+    """Blocks identical news across multiple platforms while allowing genuinely different news on same stock."""
+    if not stock_key:
+        return False
+    h_norm = re.sub(r"[^a-z0-9 ]", " ", headline.lower())
+    h_norm = re.sub(r"\s+", " ", h_norm).strip()
+    cutoff = int(time.time()) - (48 * 3600)
+    with DB_LOCK:
+        rows = conn.execute(
+            "SELECT category, headline_norm FROM sent_event_fingerprints WHERE stock_key = ? AND created_at >= ?",
+            (stock_key, cutoff),
+        ).fetchall()
+    h_tokens = {w for w in h_norm.split() if len(w) >= 3}
+    for old_cat, old_h in rows:
+        ratio = difflib.SequenceMatcher(None, h_norm, old_h).ratio()
+        if ratio >= 0.52:
+            return True
+        old_tokens = {w for w in old_h.split() if len(w) >= 3}
+        if h_tokens and old_tokens:
+            overlap = len(h_tokens & old_tokens) / max(1, min(len(h_tokens), len(old_tokens)))
+            if overlap >= 0.55 and old_cat == category:
+                return True
+    return False
+
+
+def record_sent_stock_event(conn: sqlite3.Connection, stock_key: str, category: str, headline: str) -> None:
+    if not stock_key:
+        return
+    h_norm = re.sub(r"[^a-z0-9 ]", " ", headline.lower())
+    h_norm = re.sub(r"\s+", " ", h_norm).strip()
+    with DB_LOCK:
+        conn.execute(
+            "INSERT INTO sent_event_fingerprints (stock_key, category, headline_norm, created_at) VALUES (?, ?, ?, ?)",
+            (stock_key, category, h_norm, int(time.time())),
+        )
+        conn.commit()
+
+
+def fetch_filing_excerpt(url: str) -> str:
+    """Fetches a short text excerpt from a short/ambiguous BSE/NSE/news link to prevent directional guessing."""
+    if not url or url.lower().endswith(".pdf"):
+        return ""
+    try:
+        r = requests.get(url, headers={"User-Agent": HTTP_HEADERS["User-Agent"]}, timeout=6)
+        if r.status_code != 200 or "html" not in r.headers.get("Content-Type", "").lower():
+            return ""
+        txt = re.sub(r"<script.*?</script>|<style.*?</style>", " ", r.text, flags=re.S | re.I)
+        txt = re.sub(r"<[^>]+>", " ", txt)
+        txt = html.unescape(re.sub(r"\s+", " ", txt)).strip()
+        return txt[:900]
+    except Exception:
+        return ""
+
+
+def _calc_ema(values: list[float], period: int) -> float:
+    if not values:
+        return 0.0
+    if len(values) < period:
+        return sum(values) / len(values)
+    k = 2.0 / (period + 1)
+    ema = sum(values[:period]) / period
+    for v in values[period:]:
+        ema = v * k + ema * (1.0 - k)
+    return ema
+
+
+def _calc_rsi(closes: list[float], period: int = 14) -> float:
+    if len(closes) <= period:
+        return 50.0
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _calc_atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
+    if len(closes) < 2:
+        return 0.0
+    trs = []
+    for i in range(1, len(closes)):
+        tr = max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+        trs.append(tr)
+    if len(trs) < period:
+        return sum(trs) / max(1, len(trs))
+    atr = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return atr
+
+
+def _parse_float_metric(val) -> float | None:
+    if val is None:
+        return None
+    s = str(val).replace("%", "").replace("₹", "").replace(",", "").strip()
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def score_fundamental_quality(fund: dict) -> tuple[int, list[str]]:
+    """Scores core fundamental strength (0-100) from ROE, EPS, D/E, Promoter %, Margins, and PE."""
+    score = 50
+    notes: list[str] = []
+    eps = _parse_float_metric(fund.get("eps"))
+    roe = _parse_float_metric(fund.get("roe"))
+    de = _parse_float_metric(fund.get("de_ratio"))
+    prom = _parse_float_metric(fund.get("promoter_pct"))
+    pe = _parse_float_metric(fund.get("pe"))
+    margin = _parse_float_metric(fund.get("margins"))
+
+    if eps is not None:
+        if eps > 0:
+            score += 10
+        else:
+            score -= 30
+            notes.append("Loss-making EPS")
+    if roe is not None:
+        if roe >= 18:
+            score += 15
+            notes.append(f"High ROE {roe:.0f}%")
+        elif roe >= 12:
+            score += 8
+            notes.append(f"ROE {roe:.0f}%")
+        elif roe < 6:
+            score -= 12
+    if de is not None:
+        de_x = de / 100.0 if de > 10 else de
+        if de_x <= 0.5:
+            score += 10
+            notes.append("Low Debt")
+        elif de_x > 1.8:
+            score -= 15
+            notes.append("High Debt")
+    if prom is not None:
+        if prom >= 50:
+            score += 10
+            notes.append(f"Promoter {prom:.0f}%")
+        elif prom < 25:
+            score -= 8
+    if margin is not None and margin >= 10:
+        score += 5
+    if pe is not None:
+        if 8 <= pe <= 35:
+            score += 8
+        elif pe > 85:
+            score -= 10
+    return max(0, min(100, score)), notes
+
+
+def compute_technical_profile(symbol: str) -> dict | None:
+    """Computes 1Y OHLCV institutional technicals: EMA20/50/200, RSI14, MACD, Bollinger, ATR14, VCP Dormant Base, 52W Drawdown & Contrarian Setup."""
+    for suffix in (".NS", ".BO"):
+        try:
+            r = requests.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}{suffix}",
+                params={"range": "1y", "interval": "1d"},
+                headers={"User-Agent": HTTP_HEADERS["User-Agent"]},
+                timeout=10,
+            )
+            if r.status_code != 200:
+                continue
+            res = r.json()["chart"]["result"][0]
+            q = res["indicators"]["quote"][0]
+            opens = q.get("open") or []
+            highs = q.get("high") or []
+            lows = q.get("low") or []
+            closes = q.get("close") or []
+            vols = q.get("volume") or []
+            candles = [
+                (float(o), float(h), float(l), float(c), float(v or 0))
+                for o, h, l, c, v in zip(opens, highs, lows, closes, vols)
+                if o is not None and h is not None and l is not None and c is not None
+            ]
+            if len(candles) < 35:
+                continue
+            cs = [x[3] for x in candles]
+            hs = [x[1] for x in candles]
+            ls = [x[2] for x in candles]
+            vs = [x[4] for x in candles]
+            cmp_p = cs[-1]
+            ema20 = _calc_ema(cs, 20)
+            ema50 = _calc_ema(cs, 50)
+            ema200 = _calc_ema(cs, min(len(cs), 200))
+            rsi14 = _calc_rsi(cs, 14)
+            atr14 = _calc_atr(hs, ls, cs, 14)
+            avg_vol20 = sum(vs[-21:-1]) / 20.0 if len(vs) >= 21 else (sum(vs) / max(1, len(vs)))
+            vol_ratio = (vs[-1] / avg_vol20) if avg_vol20 > 0 else 1.0
+
+            ret_5d = ((cmp_p - cs[-6]) / cs[-6] * 100.0) if len(cs) >= 6 and cs[-6] > 0 else 0.0
+            ret_30d = ((cmp_p - cs[-22]) / cs[-22] * 100.0) if len(cs) >= 22 and cs[-22] > 0 else 0.0
+            high_52w = max(hs)
+            drawdown_52w = ((cmp_p - high_52w) / high_52w * 100.0) if high_52w > 0 else 0.0
+
+            s1 = min(ls[-20:])
+            s2 = min(ls[-60:]) if len(ls) >= 60 else min(ls)
+            r1 = max(hs[-20:])
+            r2 = max(hs[-60:]) if len(hs) >= 60 else max(hs)
+
+            range_20d_pct = ((r1 - s1) / cmp_p * 100.0) if cmp_p > 0 else 20.0
+            is_dormant_base = (-6.0 <= ret_30d <= 9.0) and (range_20d_pct <= 13.0)
+            is_overextended = (ret_5d >= 13.0) or (rsi14 >= 75.0)
+            is_contrarian_fear = (drawdown_52w <= -14.0) and (26.0 <= rsi14 <= 49.0) and (cmp_p <= s1 * 1.06 or cmp_p <= ema200 * 1.05)
+
+            if cmp_p > ema20 > ema50:
+                trend = "Strong Uptrend"
+            elif cmp_p > ema50:
+                trend = "Bullish Pullback"
+            elif cmp_p > ema20:
+                trend = "Early Reversal"
+            else:
+                trend = "Downtrend / Fear Zone"
+
+            ema12_e, ema26_e = cs[0], cs[0]
+            k12, k26 = 2.0 / 13.0, 2.0 / 27.0
+            macd_series = []
+            for c_val in cs:
+                ema12_e = c_val * k12 + ema12_e * (1.0 - k12)
+                ema26_e = c_val * k26 + ema26_e * (1.0 - k26)
+                macd_series.append(ema12_e - ema26_e)
+            macd_state = "Bullish" if macd_series[-1] > _calc_ema(macd_series, 9) else "Bearish"
+
+            sma20 = sum(cs[-20:]) / 20.0
+            std20 = math.sqrt(sum((x - sma20) ** 2 for x in cs[-20:]) / 20.0)
+            bb_up, bb_lo = sma20 + 2.0 * std20, sma20 - 2.0 * std20
+            bb_pos = "Upper Breakout" if cmp_p >= bb_up * 0.99 else ("Lower Support" if cmp_p <= bb_lo * 1.02 else "Mid-Band")
+
+            if is_overextended:
+                setup_type = "Overextended FOMO"
+                pattern = "Chasing Risk (Skip)"
+            elif is_contrarian_fear:
+                setup_type = "Contrarian Fear-Reversal"
+                pattern = f"Fear Zone Support ({drawdown_52w:.0f}% off 52W High)"
+            elif is_dormant_base and cmp_p >= r1 * 0.96:
+                setup_type = "Dormant Base Breakout"
+                pattern = f"VCP Tight Base ({range_20d_pct:.1f}% band) Breakout"
+            elif is_dormant_base:
+                setup_type = "Dormant Base Accumulation"
+                pattern = f"Quiet 30D Base ({ret_30d:+.1f}%)"
+            elif cmp_p >= r2 * 0.985 and vol_ratio >= 1.2:
+                setup_type = "Volume Breakout"
+                pattern = "60D Volume Breakout"
+            else:
+                setup_type = "Momentum Pullback"
+                pattern = "EMA Support Pullback" if cmp_p > ema50 else "Early Base Turn"
+
+            return {
+                "cmp": cmp_p, "ema20": ema20, "ema50": ema50, "ema200": ema200,
+                "rsi": rsi14, "atr": atr14, "vol_ratio": vol_ratio,
+                "s1": s1, "s2": s2, "r1": r1, "r2": r2,
+                "ret_5d": ret_5d, "ret_30d": ret_30d, "drawdown_52w": drawdown_52w,
+                "is_dormant_base": is_dormant_base, "is_overextended": is_overextended,
+                "is_contrarian_fear": is_contrarian_fear,
+                "trend": trend, "pattern": pattern, "setup_type": setup_type,
+                "macd": macd_state, "bb_pos": bb_pos,
+            }
+        except Exception:
+            continue
+    return None
 
 
 def compute_target_sl(cmp_price: float, score: int) -> tuple[str, str]:
@@ -872,6 +1161,7 @@ def send_pro_category_menu(chat_id: str, cat: str) -> None:
                 [{"text": "🎯 Today Top 10-12 Picks", "callback_data": "picks:send_today"}, {"text": "📊 Compare Last List", "callback_data": "picks:compare_last"}],
                 [{"text": "📅 Monthly Picks Report", "callback_data": "picks:monthly_report"}, {"text": "🎯 Sensex / Nifty Range", "callback_data": "pro:index_range"}],
                 [{"text": "🛡️ Stress-Test My Watchlist", "callback_data": "pro:stress_test"}, {"text": "📊 All Positive News", "callback_data": "digest:positive"}],
+                [{"text": "🔥 Contrarian & Base-Breakout Radar", "callback_data": "pro:alpha_radar"}],
                 [{"text": "🔴 All Negative News", "callback_data": "digest:negative"}, {"text": "⬅️ Back to Pro Hub", "callback_data": "menu:pro_tools"}],
             ],
         ),
@@ -1055,6 +1345,49 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
             chat_id,
             "🛡️ <b>WATCHLIST PORTFOLIO STRESS-TEST</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) + "\n\n⚠️ <i>Hamesha stop-loss aur position sizing maintain rakhein.</i>",
         )
+        return
+    if tool == "alpha_radar":
+        cutoff = int(time.time()) - (72 * 3600)
+        with DB_LOCK:
+            rows = conn.execute(
+                "SELECT company_name, ticker, market_cap, score, headline_title FROM digest_queue WHERE created_at >= ? AND score >= 15 ORDER BY score DESC",
+                (cutoff,),
+            ).fetchall()
+        found_lines = []
+        seen_r: set[str] = set()
+        for cname, ticker, mcap, score, htitle in rows:
+            if mcap == "Macro / Sector" or ticker in ("SECTOR", "MACRO", "N/A", ""):
+                continue
+            if ticker in seen_r:
+                continue
+            tech = compute_technical_profile(ticker)
+            if not tech or tech["is_overextended"]:
+                continue
+            if not (tech["is_contrarian_fear"] or tech["is_dormant_base"]):
+                continue
+            fund = fetch_stock_fundamentals(ticker)
+            f_score, f_notes = score_fundamental_quality(fund)
+            if f_score < 55:
+                continue
+            seen_r.add(ticker)
+            badge = "🔥 Fear-Zone Reversal" if tech["is_contrarian_fear"] else "🚀 Dormant Base Breakout"
+            found_lines.append(
+                f"• <b>{html.escape(cname)} ({html.escape(ticker)})</b> — <b>{badge}</b>\n"
+                f"   💰 CMP: ₹{tech['cmp']:,.2f} | RSI: {tech['rsi']:.0f} | 52W Off: {tech['drawdown_52w']:.0f}% | Fund Score: {f_score}/100\n"
+                f"   📝 <i>{html.escape(htitle)} ({', '.join(f_notes[:2]) or 'Solid Base'})</i>"
+            )
+            if len(found_lines) >= 6:
+                break
+        if found_lines:
+            send_telegram_text(
+                chat_id,
+                "🧠 <b>CONTRARIAN & DORMANT BASE-BREAKOUT RADAR</b>\n━━━━━━━━━━━━━━━━━━\n"
+                "Strong Fundamentals + Fear/Quiet Base (No FOMO Chasing):\n\n"
+                + safe_join_lines(found_lines, max_len=3500)
+                + "\n\n⚠️ <i>Warning: Yeh institutional technical+fundamental filter hai, SEBI advice nahi.</i>",
+            )
+        else:
+            send_telegram_text(chat_id, "🧠 Abhi koi strict Contrarian Fear-Reversal ya Dormant Base-Breakout setup qualify nahi hua — naya catalyst aate hi yahan dikhega!")
         return
     send_telegram_text(chat_id, "ℹ️ Is category me abhi koi latest update ya news available nahi hai — jaise hi naya signal aayega, yahan update ho jayega!")
 
@@ -1370,6 +1703,15 @@ def send_filtered_digest(conn: sqlite3.Connection, chat_id: str, query_text: str
         send_telegram_text(chat_id, header + body)
 
 
+SECTOR_INDICES = [
+    ("Nifty Bank", "^NSEBANK"),
+    ("Nifty IT", "^CNXIT"),
+    ("Nifty Pharma", "^CNXPHARMA"),
+    ("Nifty Auto", "^CNXAUTO"),
+    ("Nifty Metal", "^CNXMETAL"),
+]
+
+
 def send_live_market_snapshot(chat_id: str) -> None:
     lines = []
     for label, sym in GLOBAL_TICKERS:
@@ -1377,7 +1719,15 @@ def send_live_market_snapshot(chat_id: str) -> None:
         if q:
             dot = "🟢" if q["pct"] >= 0 else "🔴"
             lines.append(f"{dot} <b>{label}:</b> {q['price']:,.2f} (<b>{q['pct']:+.2f}%</b>)")
-    send_telegram_text(chat_id, "📊 <b>LIVE GLOBAL & INDIA SNAPSHOT</b>\n━━━━━━━━━━━━━━━━━━\n" + ("\n".join(lines) if lines else "Market data abhi unavailable hai."))
+    sec_lines = []
+    for slabel, ssym in SECTOR_INDICES:
+        sq = fetch_yahoo_quote_details(ssym)
+        if sq:
+            sdot = "🟢" if sq["pct"] >= 0 else "🔴"
+            sec_lines.append(f"{sdot} <b>{slabel}:</b> {sq['pct']:+.2f}%")
+    sec_block = ("\n\n🏭 <b>Sectoral Heatmap:</b>\n" + "\n".join(sec_lines)) if sec_lines else ""
+    body = ("\n".join(lines) + sec_block) if lines else "Market data abhi unavailable hai."
+    send_telegram_text(chat_id, "📊 <b>LIVE GLOBAL, INDIA & SECTOR SNAPSHOT</b>\n━━━━━━━━━━━━━━━━━━\n" + body)
 
 
 def send_upcoming_events_list(conn: sqlite3.Connection, chat_id: str) -> None:
@@ -1390,7 +1740,7 @@ def send_upcoming_events_list(conn: sqlite3.Connection, chat_id: str) -> None:
         f"{'🟢' if s >= 0 else '🔴'} <b>{html.escape(c)}</b> ({html.escape(d)})\n   🏷 {html.escape(t)} • Score: <b>{s:+d}</b>\n   <i>{html.escape(sm)}</i>"
         for c, t, d, s, sm in rows
     ]
-    send_telegram_text(chat_id, "📅 <b>UPCOMING BIG CORPORATE EVENTS</b>\n━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(lines))
+    send_telegram_text(chat_id, "📅 <b>UPCOMING BIG CORPORATE EVENTS</b>\n━━━━━━━━━━━━━━━━━━\n\n" + safe_join_lines(lines, max_len=3600))
 
 
 def send_stock_price_lookup(chat_id: str, official_name: str, symbol: str) -> None:
@@ -1647,7 +1997,10 @@ def process_natural_user_message(client: genai.Client, conn: sqlite3.Connection,
         return
 
     if intent.intent_type == "unrelated_chat":
-        send_telegram_text(chat_id, "📊 Main sirf <b>Indian Stock Market</b> news, watchlist aur alerts ke liye hoon — kisi stock, prediction ya setting ke baare me poochhein!")
+        if any(w in raw_text.lower() for w in ("fund", "amc", "ltd", "limited", "bank", "india", "finance", "capital", "tech", "pharma", "infra", "power", "ipo", "share", "stock", "management", "holdings", "corp", "motors")):
+            send_universal_company_briefing(client, chat_id, raw_text)
+        else:
+            send_telegram_text(chat_id, "📊 Main sirf <b>Indian Stock Market</b> news, watchlist aur alerts ke liye hoon — kisi stock, company, IPO ya setting ke baare me poochhein!")
         return
 
     if intent.intent_type == "market_prediction":
@@ -1796,7 +2149,7 @@ def process_natural_user_message(client: genai.Client, conn: sqlite3.Connection,
         return
 
     if not deduped:
-        send_telegram_text(chat_id, f"🔍 {html.escape(intent.answer_hinglish or 'Abhi is par koi matching news nahi mili.')}")
+        send_universal_company_briefing(client, chat_id, raw_text)
         return
 
     entries = []
@@ -1938,13 +2291,14 @@ def send_deep_stock_info_report(client: genai.Client | None, chat_id: str, sym: 
             f"• <b>Reference Levels:</b> Target {tgt} | SL {sl} (1–3 Months)"
         )
     else:
+        ai_body = html.escape(ai_body)
         ai_body = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", ai_body)
 
     header = (
         f"🏢 <b>{html.escape(off_name)} ({html.escape(sym)}) — DEEP RESEARCH</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"💰 <b>Price:</b> {price_line}\n"
-        f"📊 <b>52W Range:</b> {l52} – {h52} | <b>PE:</b> {pe_val}\n\n"
+        f"📊 <b>52W Range:</b> {l52} – {h52} | <b>PE:</b> {pe_val} | <b>ROE:</b> {fund.get('roe') or 'N/A'}\n⚖️ <b>D/E:</b> {fund.get('de_ratio') or 'N/A'} | <b>Margin:</b> {fund.get('margins') or 'N/A'}\n\n"
     )
     footer = "\n\n⚠️ <i>Warning: Yeh sirf live data aur fundamental research par based hai, SEBI-registered financial advice nahi. Trade karne se pehle apne advisor se salah lein.</i>"
     send_telegram_text(chat_id, (header + ai_body)[:3800] + footer)
@@ -1995,8 +2349,47 @@ def refresh_open_picks_performance(conn: sqlite3.Connection) -> None:
             conn.commit()
 
 
-def build_daily_top_10_picks(conn: sqlite3.Connection, lookback_hours: int = 36) -> list[dict]:
-    """Builds balanced Short-Term (5-6: Large/Mid/Small) + Long-Term (5-6: Large/Mid/Small) picks."""
+def refine_picks_with_ai_brain(client: genai.Client | None, picks: list[dict]) -> list[dict]:
+    """Uses Gemini as a 3-member Institutional Investment Committee to sharpen each pick's thesis."""
+    if client is None or not picks:
+        return picks
+    summary_rows = []
+    for idx, p in enumerate(picks):
+        summary_rows.append(
+            f"[{idx}] {p['company_name']} ({p['symbol']}, {p['market_cap']}, {p['horizon_type']}) | "
+            f"Setup: {p.get('setup_type', '')} | CMP ₹{p['entry_price']:.1f}, Tgt ₹{p['target_price']:.1f}, SL ₹{p['sl_price']:.1f} | "
+            f"Conviction: {p.get('conviction', 70)}/100 | Catalyst & Tech: {p['reason']}"
+        )
+    prompt = (
+        "You are a 3-member Institutional Investment Committee (Fundamental Analyst + Technical Breakout Specialist + Contrarian Crowd-Psychology Strategist).\n"
+        "For each numbered stock below, write ONE sharp, high-IQ Hinglish thesis (max 18 words) explaining WHY this setup has an asymmetric edge right now "
+        "(mentioning whether it's a dormant base breakout, fear-zone contrarian value reversal, or core fundamental catalyst — zero fluff!).\n"
+        "Return strictly one line per item formatted as: INDEX|THESIS\n\n" + "\n".join(summary_rows)
+    )
+    for mname in (GEMINI_MODEL, FALLBACK_MODEL):
+        try:
+            resp = client.models.generate_content(model=mname, contents=prompt)
+            if resp.text:
+                for line in resp.text.strip().splitlines():
+                    if "|" in line:
+                        k_str, th = line.split("|", 1)
+                        k_digits = re.sub(r"[^0-9]", "", k_str)
+                        if k_digits.isdigit():
+                            k_i = int(k_digits)
+                            if 0 <= k_i < len(picks) and th.strip():
+                                picks[k_i]["reason"] = f"[{picks[k_i].get('setup_type', 'Alpha')}] {th.strip()}"
+                break
+        except Exception as exc:
+            logger.warning("AI committee thesis failed on %s: %s", mname, exc)
+    return picks
+
+
+def build_daily_top_10_picks(
+    conn: sqlite3.Connection,
+    lookback_hours: int = 36,
+    client: genai.Client | None = None,
+) -> list[dict]:
+    """Institutional Hedge-Fund Alpha Engine: Dormant Base Breakouts + Contrarian Fear-Zone Reversals + Core Fundamentals + Strict Post-Target-Hit Cooldown."""
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
     with DB_LOCK:
@@ -2014,24 +2407,36 @@ def build_daily_top_10_picks(conn: sqlite3.Connection, lookback_hours: int = 36)
             for r in existing
         ]
 
-    cutoff = int(time.time()) - (lookback_hours * 3600)
+    # Strict Post-Target-Hit 7-Day Block (e.g. if Shakti Pumps already hit target, DO NOT repeat!)
+    hit_cut = (now_ist - timedelta(days=7)).strftime("%Y-%m-%d")
+    recent_cut = (now_ist - timedelta(days=3)).strftime("%Y-%m-%d")
+    with DB_LOCK:
+        hit_rows = conn.execute(
+            "SELECT DISTINCT symbol FROM stock_picks_history WHERE pick_date >= ? AND status = 'TARGET_HIT'",
+            (hit_cut,),
+        ).fetchall()
+        recent_rows = conn.execute(
+            "SELECT DISTINCT symbol FROM stock_picks_history WHERE pick_date >= ? AND pick_date < ?",
+            (recent_cut, today_str),
+        ).fetchall()
+    recently_hit_syms = {r[0] for r in hit_rows if r[0]}
+    recent_syms = {r[0] for r in recent_rows if r[0]}
+
+    cutoff = int(time.time()) - (max(lookback_hours, 72) * 3600)
     with DB_LOCK:
         rows = conn.execute(
-            "SELECT company_name, ticker, market_cap, score, headline_title, summary_hinglish FROM digest_queue WHERE created_at >= ? AND score >= 25 ORDER BY score DESC",
+            "SELECT company_name, ticker, market_cap, score, headline_title, summary_hinglish FROM digest_queue WHERE created_at >= ? AND score >= 18 ORDER BY score DESC",
             (cutoff,),
         ).fetchall()
 
-    # Separate into Short-Term (score >= 45) & Long-Term (score 25-44 or strong capex/order), balanced by Cap
-    short_picks, long_picks = [], []
+    candidates: list[dict] = []
     seen_syms: set[str] = set()
-    st_caps = {"Large Cap": 0, "Mid Cap": 0, "Small Cap": 0}
-    lt_caps = {"Large Cap": 0, "Mid Cap": 0, "Small Cap": 0}
 
     for cname, ticker, mcap, score, htitle, summ in rows:
         if mcap == "Macro / Sector" or ticker in ("SECTOR", "MACRO"):
             continue
         cap_bucket = "Small Cap" if "Micro" in mcap or "Small" in mcap else mcap
-        if cap_bucket not in st_caps:
+        if cap_bucket not in ("Large Cap", "Mid Cap", "Small Cap"):
             continue
 
         if ticker == "N/A" or not ticker:
@@ -2042,46 +2447,97 @@ def build_daily_top_10_picks(conn: sqlite3.Connection, lookback_hours: int = 36)
 
         if ticker in seen_syms:
             continue
-        q = fetch_yahoo_quote_details(f"{ticker}.NS") or fetch_yahoo_quote_details(f"{ticker}.BO")
-        if not q or q["price"] <= 0:
+        if ticker in recently_hit_syms:
+            continue
+        if ticker in recent_syms and score < 78:
             continue
 
-        seen_syms.add(ticker)
-        cmp_p = q["price"]
+        tech = compute_technical_profile(ticker)
+        if not tech or tech["cmp"] <= 0:
+            continue
+        if tech["is_overextended"]:
+            continue
 
-        if score >= 45 and len(short_picks) < 6 and st_caps[cap_bucket] < 2:
-            tgt = round(cmp_p * (1.08 if score >= 65 else 1.06), 2)
-            sl = round(cmp_p * 0.965, 2)
-            tf = "2–7 Days" if score >= 70 else "1–3 Weeks"
+        fund = fetch_stock_fundamentals(ticker)
+        f_score, f_notes = score_fundamental_quality(fund)
+
+        # Contrarian Fear-Reversal allowed ONLY when fundamentals are strong (f_score >= 58)
+        if tech["trend"] == "Downtrend / Fear Zone":
+            if not (tech["is_contrarian_fear"] and f_score >= 58):
+                continue
+
+        seen_syms.add(ticker)
+
+        tech_pts = 88 if tech["is_dormant_base"] else (85 if tech["is_contrarian_fear"] else (72 if tech["macd"] == "Bullish" else 55))
+        if tech["vol_ratio"] >= 1.25:
+            tech_pts = min(100, tech_pts + 8)
+        conviction = int(round(0.35 * min(100, score + 15) + 0.35 * tech_pts + 0.30 * f_score))
+
+        candidates.append({
+            "company_name": cname, "symbol": ticker, "market_cap": cap_bucket,
+            "score": score, "htitle": htitle, "tech": tech, "fund": fund,
+            "f_score": f_score, "f_notes": f_notes, "conviction": conviction,
+        })
+        if len(candidates) >= 28:
+            break
+
+    candidates.sort(key=lambda x: x["conviction"], reverse=True)
+
+    short_picks, long_picks = [], []
+    st_caps = {"Large Cap": 0, "Mid Cap": 0, "Small Cap": 0}
+    lt_caps = {"Large Cap": 0, "Mid Cap": 0, "Small Cap": 0}
+
+    for c in candidates:
+        cap_bucket = c["market_cap"]
+        tech = c["tech"]
+        cmp_p = tech["cmp"]
+        atr = tech["atr"] if tech["atr"] > 0 else cmp_p * 0.02
+        f_tag = f" ({', '.join(c['f_notes'][:2])})" if c["f_notes"] else ""
+
+        if (c["score"] >= 35 or tech["is_dormant_base"] or tech["is_contrarian_fear"]) and len(short_picks) < 6 and st_caps[cap_bucket] < 2:
+            raw_sl = max(tech["s1"] * 0.992, cmp_p - 1.5 * atr)
+            sl = round(min(cmp_p * 0.972, max(cmp_p * 0.93, raw_sl)), 2)
+            risk = max(cmp_p - sl, cmp_p * 0.028)
+            raw_tgt = max(cmp_p + 2.3 * risk, min(tech["r2"] * 1.04, cmp_p + 2.8 * atr))
+            tgt = round(min(cmp_p * 1.16, max(cmp_p * 1.05, raw_tgt)), 2)
+            rr = round((tgt - cmp_p) / max(0.01, cmp_p - sl), 1)
+            tf = "3–10 Days" if c["score"] >= 65 else "1–3 Weeks"
             short_picks.append({
-                "horizon_type": "Short-Term", "company_name": cname, "symbol": ticker,
+                "horizon_type": "Short-Term", "company_name": c["company_name"], "symbol": c["symbol"],
                 "market_cap": cap_bucket, "entry_price": cmp_p, "target_price": tgt,
-                "sl_price": sl, "timeframe_label": tf, "impact_score": score, "reason": htitle,
+                "sl_price": sl, "timeframe_label": tf, "impact_score": c["score"],
+                "setup_type": tech["setup_type"], "conviction": c["conviction"],
+                "reason": f"[{tech['setup_type']}] {c['htitle']} | {tech['pattern']} • RSI {tech['rsi']:.0f} • R:R 1:{rr}{f_tag}",
             })
             st_caps[cap_bucket] += 1
-        elif len(long_picks) < 6 and lt_caps[cap_bucket] < 2:
-            tgt = round(cmp_p * 1.25, 2)
-            sl = round(cmp_p * 0.88, 2)
+        elif c["f_score"] >= 55 and len(long_picks) < 6 and lt_caps[cap_bucket] < 2:
+            raw_sl = max(tech["s2"] * 0.95, cmp_p - 2.6 * atr)
+            sl = round(min(cmp_p * 0.91, max(cmp_p * 0.84, raw_sl)), 2)
+            risk = max(cmp_p - sl, cmp_p * 0.08)
+            tgt = round(min(cmp_p * 1.42, max(cmp_p * 1.20, cmp_p + 2.6 * risk)), 2)
+            rr = round((tgt - cmp_p) / max(0.01, cmp_p - sl), 1)
             tf = "6–15 Months"
             long_picks.append({
-                "horizon_type": "Long-Term", "company_name": cname, "symbol": ticker,
+                "horizon_type": "Long-Term", "company_name": c["company_name"], "symbol": c["symbol"],
                 "market_cap": cap_bucket, "entry_price": cmp_p, "target_price": tgt,
-                "sl_price": sl, "timeframe_label": tf, "impact_score": score, "reason": htitle,
+                "sl_price": sl, "timeframe_label": tf, "impact_score": c["score"],
+                "setup_type": tech["setup_type"], "conviction": c["conviction"],
+                "reason": f"[{tech['setup_type']}] {c['htitle']} | {tech['pattern']} • RSI {tech['rsi']:.0f} • R:R 1:{rr}{f_tag}",
             })
             lt_caps[cap_bucket] += 1
 
         if len(short_picks) >= 5 and len(long_picks) >= 5:
             break
 
-    all_picks = short_picks + long_picks
+    all_picks = refine_picks_with_ai_brain(client, short_picks + long_picks)
     now_ts = int(time.time())
     with DB_LOCK:
         for p in all_picks:
             conn.execute(
                 """
                 INSERT INTO stock_picks_history
-                (pick_date, horizon_type, company_name, symbol, market_cap, entry_price, target_price, sl_price, timeframe_label, impact_score, reason, status, last_price, pct_change, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, 0, ?)
+                (pick_date, horizon_type, company_name, symbol, market_cap, entry_price, target_price, sl_price, timeframe_label, impact_score, reason, status, last_price, pct_change, day_high_pct, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, 0, 0, ?)
                 """,
                 (
                     today_str, p["horizon_type"], p["company_name"], p["symbol"],
@@ -2093,61 +2549,14 @@ def build_daily_top_10_picks(conn: sqlite3.Connection, lookback_hours: int = 36)
     return all_picks
 
 
-def send_930pm_picks_prompt(conn: sqlite3.Connection, subs: list[dict], custom_msg: str | None = None) -> None:
-    if custom_msg:
-        broadcast_to_subscribers(conn, subs, custom_msg)
-        return
-    now_ist = datetime.now(IST)
-    msg = (
-        f"🎯 <b>9:30 PM TOP 10–12 INSTITUTIONAL PICKS ({now_ist.strftime('%d %b %Y')})</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"Aaj ke News Impact + Fundamentals par based:\n"
-        f"• ⚡ <b>5–6 Short-Term Picks</b> (Large, Mid & Small Cap)\n"
-        f"• 💎 <b>5–6 Long-Term Picks</b> (Large, Mid & Small Cap)\n"
-        f"• 📊 Sabhi me <b>Entry, Target, SL, Timeframe</b> aur <b>Pichli List ka Live Result</b>!\n\n"
-        f"Kya aap aaj ki list dekhna chahte hain?"
-    )
-    kb = {
-        "inline_keyboard": [
-            [{"text": "✅ Yes, Send Top 10–12 Picks", "callback_data": "picks:send_today"}],
-            [{"text": "🌅 Subah 8:30 AM Updated List Chahiye", "callback_data": "picks:want_morning"}],
-            [{"text": "📊 Compare Last List vs Today Price", "callback_data": "picks:compare_last"}],
-        ]
-    }
-    eligible = [s for s in subs if s.get("digest_enabled", 1) == 1]
-    if eligible:
-        broadcast_to_subscribers(conn, eligible, msg, reply_markup=kb)
-
-
-def send_top_10_12_picks_to_user(conn: sqlite3.Connection, chat_id: str, lookback_hours: int = 36) -> None:
+def send_top_10_12_picks_to_user(conn: sqlite3.Connection, chat_id: str, lookback_hours: int = 36, client: genai.Client | None = None) -> None:
     refresh_open_picks_performance(conn)
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
 
-    # Show yesterday's / previous list performance if available
-    with DB_LOCK:
-        prev_date_row = conn.execute(
-            "SELECT DISTINCT pick_date FROM stock_picks_history WHERE pick_date < ? ORDER BY pick_date DESC LIMIT 1",
-            (today_str,),
-        ).fetchone()
-    if prev_date_row:
-        pdate = prev_date_row[0]
-        with DB_LOCK:
-            prev_rows = conn.execute(
-                "SELECT company_name, symbol, entry_price, last_price, pct_change, status FROM stock_picks_history WHERE pick_date = ? LIMIT 12",
-                (pdate,),
-            ).fetchall()
-        if prev_rows:
-            plines = [
-                f"• <b>{r[1]}</b>: ₹{r[2]:,.2f} → ₹{r[3]:,.2f} (<b>{r[4]:+.2f}%</b>) • {status_badge(r[5])}"
-                for r in prev_rows
-            ]
-            send_telegram_text(
-                chat_id,
-                f"📊 <b>PICHLI LIST PERFORMANCE ({html.escape(pdate)})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(plines),
-            )
 
-    picks = build_daily_top_10_picks(conn, lookback_hours=lookback_hours)
+
+    picks = build_daily_top_10_picks(conn, lookback_hours=lookback_hours, client=client)
     if not picks:
         send_telegram_text(chat_id, "🎯 Abhi aaj ke sufficient positive-impact stocks queue me nahi hain — thodi der me dobara check karein.")
         return
@@ -2166,10 +2575,14 @@ def send_top_10_12_picks_to_user(conn: sqlite3.Connection, chat_id: str, lookbac
             if fund.get("pe") or fund.get("promoter_pct"):
                 parts = [f"PE: {fund['pe']}" if fund.get("pe") else "", f"Prom: {fund['promoter_pct']}" if fund.get("promoter_pct") else ""]
                 f_txt = f" | {' • '.join(x for x in parts if x)}"
+            risk_ps = max(0.01, p["entry_price"] - p["sl_price"])
+            safe_qty = max(1, int(1500.0 / risk_ps))
+            if fund.get("roe"):
+                f_txt += f" • ROE: {fund['roe']}"
             lines.append(
                 f"{i}. 🟢 <b>{html.escape(p['company_name'])}</b> (<code>{html.escape(p['symbol'])}</code> • {html.escape(p['market_cap'])}{track})\n"
                 f"   💰 CMP: <b>₹{p['entry_price']:,.2f}</b> | 🎯 Target: <b>₹{p['target_price']:,.2f}</b> | 🛑 SL: <b>₹{p['sl_price']:,.2f}</b>\n"
-                f"   ⏱ <b>Time:</b> {html.escape(p['timeframe_label'])} | 📊 Score: <b>+{p['impact_score']}</b>{f_txt}\n"
+                f"   ⏱ <b>Time:</b> {html.escape(p['timeframe_label'])} | 📊 Score: <b>+{p['impact_score']}</b> | ⚖️ Qty/₹1L: <b>{safe_qty}</b>{f_txt}\n"
                 f"   📝 <i>{html.escape(p['reason'])}</i>"
             )
         return "\n\n".join(lines)
@@ -2186,7 +2599,8 @@ def send_top_10_12_picks_to_user(conn: sqlite3.Connection, chat_id: str, lookbac
     )
     kb = {
         "inline_keyboard": [
-            [{"text": "📊 Compare List with Today's Price", "callback_data": "picks:compare_last"}],
+            [{"text": "📊 Kal Ki List Performance Dekhni Hai? (Yes)", "callback_data": "picks:prev_perf_yes"}],
+            [{"text": "🔍 Compare List with Today's Price", "callback_data": "picks:compare_last"}],
             [{"text": "📅 This Month Performance Report", "callback_data": "picks:monthly_report"}],
         ]
     }
@@ -2194,6 +2608,100 @@ def send_top_10_12_picks_to_user(conn: sqlite3.Connection, chat_id: str, lookbac
         send_telegram_text(chat_id, f"💎 <b>LONG-TERM PICKS ({today_str})</b>\n━━━━━━━━━━━━━━━━━━\n\n" + fmt_section("Long-Term (Large / Mid / Small Cap):", lt_list) + footer, reply_markup=kb)
     else:
         send_telegram_text(chat_id, "📊 Performance Tools:" + footer, reply_markup=kb)
+
+
+
+def send_prev_list_performance(conn: sqlite3.Connection, chat_id: str) -> None:
+    refresh_open_picks_performance(conn)
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    with DB_LOCK:
+        prev_date_row = conn.execute(
+            "SELECT DISTINCT pick_date FROM stock_picks_history WHERE pick_date < ? ORDER BY pick_date DESC LIMIT 1",
+            (today_str,),
+        ).fetchone()
+    if not prev_date_row:
+        send_telegram_text(chat_id, "📊 Abhi pichle din ki koi saved picks list nahi hai.")
+        return
+    pdate = prev_date_row[0]
+    with DB_LOCK:
+        prev_rows = conn.execute(
+            "SELECT company_name, symbol, entry_price, last_price, pct_change, status FROM stock_picks_history WHERE pick_date = ? LIMIT 12",
+            (pdate,),
+        ).fetchall()
+    if not prev_rows:
+        send_telegram_text(chat_id, "📊 Pichle din ki list me koi record nahi mila.")
+        return
+    plines = [
+        f"• <b>{html.escape(r[1])}</b>: ₹{r[2]:,.2f} → ₹{r[3]:,.2f} (<b>{r[4]:+.2f}%</b>) • {status_badge(r[5])}"
+        for r in prev_rows
+    ]
+    send_telegram_text(
+        chat_id,
+        f"📊 <b>PICHLI LIST PERFORMANCE ({html.escape(pdate)})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(plines),
+    )
+
+
+def send_universal_company_briefing(client: genai.Client | None, chat_id: str, user_query: str) -> None:
+    """Handles ANY Indian company, AMC (e.g. SBI Funds Management), unlisted/pre-IPO, or obscure stock — NEVER says 'pata nahi'."""
+    news_items: list[dict[str, str]] = []
+    seen_t: set[str] = set()
+    for q_suffix in ("India stock OR IPO OR NSE OR BSE OR SEBI", "AMC OR mutual fund OR financials OR news"):
+        try:
+            r = requests.get(
+                f"https://news.google.com/rss/search?q={quote_plus(f'{user_query} {q_suffix}')}&hl=en-IN&gl=IN&ceid=IN:en",
+                headers=HTTP_HEADERS,
+                timeout=8,
+            )
+            if r.status_code == 200:
+                for e in feedparser.parse(r.content).entries[:4]:
+                    t = (e.get("title") or "").strip()
+                    if t and t.lower() not in seen_t:
+                        seen_t.add(t.lower())
+                        news_items.append({"title": t, "link": e.get("link", ""), "pub": format_published_ist(e)})
+        except Exception:
+            continue
+
+    news_ctx = "\n".join(f"- {x['title']} ({x['pub']})" for x in news_items[:6]) or "No breaking headline in last 48h RSS."
+    ai_ans = ""
+    if client is not None:
+        prompt = (
+            f"User asked about: {user_query}\n\n"
+            f"LIVE GOOGLE NEWS:\n{news_ctx}\n\n"
+            "You are an elite Indian stock market analyst with 8 years of experience. NEVER say 'I don't know' or 'data nahi hai'.\n"
+            "Provide a crisp, accurate Hinglish briefing covering:\n"
+            "1. **Company & Listing Status:** Kya yeh NSE/BSE par listed hai, ya Unlisted / Pre-IPO / Subsidiary / AMC hai (e.g. SBI Funds Management = India's largest AMC, JV of SBI & Amundi, IPO/valuation context)?\n"
+            "2. **Business & Latest News:** Company kya kaam karti hai aur live news/catalysts kya hain.\n"
+            "3. **Listed Peers & Valuation Context:** Iske top 3-4 listed Indian competitors (with approx PE/sector benchmark).\n"
+            "4. **Investor Takeaway:** Agar listed hai toh key levels/approach, aur agar unlisted/IPO-bound hai toh parent stock (jaise SBIN) ya listed peers par kaise play karein.\n"
+            "Use clean bold headings and bullets, no markdown tables."
+        )
+        for mname in (GEMINI_MODEL, FALLBACK_MODEL):
+            try:
+                resp = client.models.generate_content(model=mname, contents=prompt)
+                if resp.text:
+                    ai_ans = resp.text.strip()
+                    break
+            except Exception as exc:
+                logger.warning("Universal briefing failed on %s: %s", mname, exc)
+
+    if not ai_ans:
+        ai_ans = "Is entity/company ke liye live news search ki gayi hai — niche latest updates dekhein."
+    else:
+        ai_ans = html.escape(ai_ans)
+        ai_ans = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", ai_ans)
+
+    links_block = ""
+    if news_items:
+        links_block = "\n\n📰 <b>Latest Related News:</b>\n" + "\n".join(
+            f"• <a href=\"{html.escape(x['link'])}\">{html.escape(x['title'][:105])}</a>"
+            for x in news_items[:4]
+        )
+
+    footer = "\n\n⚠️ <i>Warning: Yeh sirf live search, company profile aur market research par based hai, SEBI-registered financial advice nahi.</i>"
+    send_telegram_text(
+        chat_id,
+        f"🧠 <b>DEEPX INTELLIGENCE: {html.escape(user_query[:60])}</b>\n━━━━━━━━━━━━━━━━━━\n\n{ai_ans[:2800]}{links_block}{footer}",
+    )
 
 
 def send_compare_last_list(conn: sqlite3.Connection, chat_id: str) -> None:
@@ -2365,16 +2873,15 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                 elif cb_data.startswith("procat:"):
                     send_pro_category_menu(chat_id, cb_data.replace("procat:", ""))
                 elif cb_data == "picks:send_today":
-                    send_top_10_12_picks_to_user(conn, chat_id)
+                    send_top_10_12_picks_to_user(conn, chat_id, client=client)
                 elif cb_data == "picks:compare_last":
                     send_compare_last_list(conn, chat_id)
+                elif cb_data == "picks:prev_perf_yes":
+                    send_prev_list_performance(conn, chat_id)
                 elif cb_data == "picks:monthly_report":
                     send_monthly_performance_report(conn, chat_id=chat_id)
-                elif cb_data == "picks:want_morning":
-                    with DB_LOCK:
-                        conn.execute("UPDATE subscribers SET morning_picks_optin = 1 WHERE chat_id = ?", (chat_id,))
-                        conn.commit()
-                    send_telegram_text(chat_id, "🌅 <b>Done!</b> Kal subah <b>8:30 AM IST</b> par aapko freshly updated Top 10–12 Stock Picks mil jayenge.")
+                elif cb_data == "picks:monthly_no":
+                    send_telegram_text(chat_id, "👍 Thik hai! Jab chahein <b>Top 12 Picks</b> se Monthly Report dekh sakte hain.")
                 elif cb_data.startswith("pro:"):
                     run_pro_tool_action(client, conn, chat_id, cb_data.replace("pro:", ""))
                 elif cb_data == "menu:stock_search":
@@ -2392,7 +2899,7 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                 elif cb_data == "menu:top_picks":
                     now_ist = datetime.now(IST)
                     if is_market_open_day(now_ist):
-                        send_top_10_12_picks_to_user(conn, chat_id)
+                        send_top_10_12_picks_to_user(conn, chat_id, client=client)
                     else:
                         fact = get_next_market_fact(conn)
                         send_telegram_text(
@@ -2530,6 +3037,26 @@ def format_published_ist(entry: dict) -> str:
     return datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
 
+def parse_published_epoch(entry: dict) -> int:
+    tm = entry.get("published_parsed") or entry.get("updated_parsed")
+    if tm:
+        try:
+            return int(calendar.timegm(tm))
+        except Exception:
+            pass
+    raw = (entry.get("published") or entry.get("updated") or entry.get("date") or "").strip()
+    if raw:
+        for parser_fn in (parsedate_to_datetime, lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))):
+            try:
+                dt = parser_fn(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return int(dt.timestamp())
+            except Exception:
+                continue
+    return int(time.time())
+
+
 def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
     try:
         resp = requests.get(feed_cfg["url"], headers=HTTP_HEADERS, timeout=15)
@@ -2539,7 +3066,7 @@ def fetch_feed_entries(feed_cfg: dict[str, str]) -> list[dict[str, str]]:
             {
                 "source": feed_cfg["name"], "kind": feed_cfg["kind"],
                 "title": e.get("title", "").strip(), "summary": e.get("summary", "").strip(),
-                "link": e.get("link", feed_cfg["url"]).strip(), "published": format_published_ist(e),
+                "link": e.get("link", feed_cfg["url"]).strip(), "published": format_published_ist(e), "pub_ts": parse_published_epoch(e),
             }
             for e in parsed.entries[:20]
         ]
@@ -2615,15 +3142,24 @@ RULES:
 SCORING HORIZON (-100 to +100):
 - +75..+100: 1-2 days | +50..+74: within 1 month | +25..+49: 1-2 months | +1..+24: long term
 - -1..-24: long term | -25..-49: 1-2 months | -50..-74: within 1 month | -75..-100: 1-2 days
-Write summary_hinglish in 1 crisp Hinglish sentence.
+9. ZERO-HALLUCINATION BUY vs SALE RULE: NEVER flip a SALE/DISPOSAL into a BUY/INCREASE! Words like 'disposal', 'sale', 'sold', 'divest', 'reduce', 'offload', 'exit', 'pledge created', 'invocation' ALWAYS mean STAKE DECREASE / BEARISH -> impact_score MUST BE NEGATIVE (-30 to -75) and sentiment='Negative'. If a Reg 29(1)/29(2)/SAST disclosure does NOT explicitly confirm acquisition vs disposal, DO NOT GUESS -> set impact_score=0 and sentiment='Neutral'.
+10. INSTITUTIONAL HEDGE-FUND CONVICTION: Think like a disciplined analyst who exploits crowd emotion instead of chasing FOMO. Small routine orders (<2% of market cap) or vague PR statements get low scores (+5 to +20). Reserve 65+ ONLY for genuinely material earnings/order/regulatory/promoter inflection points.
+Write summary_hinglish in 1 crisp, analytical Hinglish sentence stating the EXACT financial/fundamental impact.
 """.strip()
 
 
 def analyze_batch(client: genai.Client, batch: list[dict[str, str]]) -> dict[int, NewsAnalysis]:
-    prompt = "\n".join(
-        f"[ITEM {idx}]\nSource: {item['source']} (kind={item['kind']})\nPublished: {item['published']}\nTitle: {item['title']}\nDetails: {item['summary'][:500]}\n"
-        for idx, item in enumerate(batch)
-    )
+    enriched_lines = []
+    for idx, item in enumerate(batch):
+        details = item.get("summary", "")[:500]
+        if len(details) < 150 and any(k in item["title"].lower() for k in ("29(", "sast", "insider", "stake", "disposal", "acquisition", "order", "resign")):
+            extra_txt = fetch_filing_excerpt(item.get("link", ""))
+            if extra_txt:
+                details = f"{details} | Filing Context: {extra_txt[:500]}"
+        enriched_lines.append(
+            f"[ITEM {idx}]\nSource: {item['source']} (kind={item['kind']})\nPublished: {item['published']}\nTitle: {item['title']}\nDetails: {details}\n"
+        )
+    prompt = "\n".join(enriched_lines)
     for attempt in range(3):
         model_name = GEMINI_MODEL if attempt < 2 else FALLBACK_MODEL
         try:
@@ -2780,7 +3316,7 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         if is_market_open_day(now_ist):
             lb_hours = 60 if now_ist.weekday() == 0 else 36
             for s in subs:
-                send_top_10_12_picks_to_user(conn, s["chat_id"], lookback_hours=lb_hours)
+                send_top_10_12_picks_to_user(conn, s["chat_id"], lookback_hours=lb_hours, client=client)
         else:
             fact = get_next_market_fact(conn)
             holiday_msg = (
@@ -2802,11 +3338,24 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         send_weekly_performance_report(conn, subs=subs)
         set_state(conn, "last_weekly_report_date", today_str)
 
-    # 6. Monthly Expiry Performance Report (Last Thursday of Month at 4:35 PM IST)
+    # 6. Monthly Expiry Performance Prompt (Last Thursday of Month AFTER market close, Yes/No)
     next_week = now_ist + timedelta(days=7)
-    if now_ist.weekday() == 3 and next_week.month != now_ist.month and 1630 <= hhmm <= 1650:
+    if now_ist.weekday() == 3 and next_week.month != now_ist.month and 1615 <= hhmm <= 1645:
         if get_state(conn, "last_monthly_report_month") != now_ist.strftime("%Y-%m"):
-            send_monthly_performance_report(conn, subs=subs)
+            kb_m = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Yes, Monthly Report Dikhao", "callback_data": "picks:monthly_report"},
+                        {"text": "❌ No", "callback_data": "picks:monthly_no"},
+                    ]
+                ]
+            }
+            broadcast_to_subscribers(
+                conn,
+                subs,
+                f"📅 <b>MONTHLY EXPIRY PERFORMANCE REPORT ({now_ist.strftime('%b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\nIs mahine ke sabhi Top Picks ka Boom / Target Hit & SL Hit summary report dekhna chahte hain?",
+                reply_markup=kb_m,
+            )
             set_state(conn, "last_monthly_report_month", now_ist.strftime("%Y-%m"))
 
 
@@ -2823,16 +3372,40 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
     maybe_send_scheduled_briefings(client, conn, subs)
     check_commodity_shocks(conn, subs)
 
-    logger.info("Scanning %d official feeds...", len(FEEDS))
+    # Daily DB auto-cleanup (keeps RAM/storage lean on 256MB hosting)
+    today_clean = datetime.now(IST).strftime("%Y-%m-%d")
+    if get_state(conn, "last_db_cleanup") != today_clean:
+        now_ep = int(time.time())
+        with DB_LOCK:
+            conn.execute("DELETE FROM seen_items WHERE seen_at < ?", (now_ep - 7 * 86400,))
+            conn.execute("DELETE FROM digest_queue WHERE created_at < ?", (now_ep - 10 * 86400,))
+            conn.execute("DELETE FROM sent_event_fingerprints WHERE created_at < ?", (now_ep - 7 * 86400,))
+            conn.execute("DELETE FROM upcoming_events WHERE created_at < ?", (now_ep - 14 * 86400,))
+            conn.commit()
+        set_state(conn, "last_db_cleanup", today_clean)
+
+    logger.info("Scanning %d official feeds in parallel...", len(FEEDS))
     pending_items: list[tuple[str, dict[str, str]]] = []
-    for feed_cfg in FEEDS:
-        entries = fetch_feed_entries(feed_cfg)
-        logger.info("Fetched %d items from %s", len(entries), feed_cfg["name"])
+    feed_results: list[tuple[str, list[dict[str, str]]]] = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fut_map = {pool.submit(fetch_feed_entries, fc): fc["name"] for fc in FEEDS}
+        for fut in as_completed(fut_map):
+            fname = fut_map[fut]
+            try:
+                feed_results.append((fname, fut.result()))
+            except Exception:
+                feed_results.append((fname, []))
+    for fname, entries in feed_results:
+        logger.info("Fetched %d items from %s", len(entries), fname)
         for item in entries:
             if not item["title"]:
                 continue
             item_hash = make_item_hash(item["source"], item["title"], item["link"])
             if is_seen(conn, item_hash):
+                continue
+            age_sec = int(time.time()) - int(item.get("pub_ts") or int(time.time()))
+            if age_sec > 86400:
+                mark_seen(conn, item_hash, item["source"], item["title"], 0)
                 continue
             if not should_analyze(item["title"], item["summary"], item["kind"]):
                 mark_seen(conn, item_hash, item["source"], item["title"], 0)
@@ -2869,16 +3442,20 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                     )
                     conn.commit()
 
+            age_sec = int(time.time()) - int(item.get("pub_ts") or int(time.time()))
+            if age_sec > INSTANT_MAX_AGE_SECONDS:
+                continue
+
             if analysis.is_sector_wide or analysis.market_cap == "Macro / Sector":
                 cd_key = f"sector:{analysis.affected_sectors}"
                 if is_in_cooldown(conn, cd_key, hours=SECTOR_COOLDOWN_HOURS):
                     continue
-            elif not analysis.is_red_flag:
-                cd_key = normalize_stock_key(analysis.company_name, analysis.ticker_or_code)
-                if is_in_cooldown(conn, cd_key, hours=COMPANY_COOLDOWN_HOURS):
-                    continue
+                ev_stock_key = cd_key
             else:
+                ev_stock_key = normalize_stock_key(analysis.company_name, analysis.ticker_or_code)
                 cd_key = ""
+                if is_duplicate_stock_event(conn, ev_stock_key, analysis.category, analysis.headline_title):
+                    continue
 
             matching_subs = [s for s in subs if should_send_instant_to_user(s, analysis)]
             if matching_subs:
@@ -2887,6 +3464,7 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
                     alerts_sent += sent
                     if cd_key:
                         update_cooldown(conn, cd_key)
+                    record_sent_stock_event(conn, ev_stock_key, analysis.category, analysis.headline_title)
                     time.sleep(1.2)
 
         if i + BATCH_SIZE < len(pending_items):
