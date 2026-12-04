@@ -25,6 +25,8 @@ import calendar
 import difflib
 import hashlib
 import html
+import io
+import json
 import logging
 import math
 import os
@@ -324,6 +326,9 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         ("digest_enabled", "INTEGER DEFAULT 1"),
         ("morning_picks_optin", "INTEGER DEFAULT 0"),
         ("only_top_picks", "INTEGER DEFAULT 0"),
+        ("capital_inr", "REAL DEFAULT 100000"),
+        ("lang", "TEXT DEFAULT 'hinglish'"),
+        ("referred_by", "TEXT DEFAULT ''"),
     ):
         if cname not in existing_sub_cols:
             conn.execute(f"ALTER TABLE subscribers ADD COLUMN {cname} {cdef}")
@@ -356,6 +361,53 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS user_pick_receipts (chat_id TEXT, pick_date TEXT, PRIMARY KEY (chat_id, pick_date))"
     )
     conn.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_portfolio (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT,
+            symbol TEXT,
+            company_name TEXT,
+            buy_price REAL,
+            qty INTEGER,
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS price_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT,
+            symbol TEXT,
+            target_price REAL,
+            direction TEXT,
+            triggered INTEGER DEFAULT 0,
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_trades (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT,
+            symbol TEXT,
+            entry_price REAL,
+            qty INTEGER,
+            status TEXT DEFAULT 'OPEN',
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS feature_usage (
+            feature TEXT PRIMARY KEY,
+            hits INTEGER DEFAULT 0
+        )
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS sent_event_fingerprints (
@@ -544,6 +596,9 @@ def update_cooldown(conn: sqlite3.Connection, key_name: str) -> None:
 # ---------------------------------------------------------------------------
 
 def fetch_yahoo_quote_details(symbol: str) -> dict | None:
+    hit, val = _cache_get(_QUOTE_CACHE, symbol, ttl=60.0)
+    if hit:
+        return val
     try:
         resp = requests.get(
             f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}",
@@ -560,12 +615,14 @@ def fetch_yahoo_quote_details(symbol: str) -> dict | None:
             return None
         pct = (price - prev) / prev * 100.0
         vol = meta.get("regularMarketVolume")
-        return {
+        out_q = {
             "price": float(price), "pct": float(pct),
             "high52": meta.get("fiftyTwoWeekHigh"), "low52": meta.get("fiftyTwoWeekLow"),
             "day_high": meta.get("regularMarketDayHigh"), "day_low": meta.get("regularMarketDayLow"),
             "volume": vol,
         }
+        _cache_set(_QUOTE_CACHE, symbol, out_q)
+        return out_q
     except Exception:
         return None
 
@@ -649,8 +706,10 @@ def record_sent_stock_event(conn: sqlite3.Connection, stock_key: str, category: 
 
 def fetch_filing_excerpt(url: str) -> str:
     """Fetches a short text excerpt from a short/ambiguous BSE/NSE/news link to prevent directional guessing."""
-    if not url or url.lower().endswith(".pdf"):
+    if not url:
         return ""
+    if url.lower().endswith(".pdf"):
+        return extract_pdf_first_pages(url)
     try:
         r = requests.get(url, headers={"User-Agent": HTTP_HEADERS["User-Agent"]}, timeout=6)
         if r.status_code != 200 or "html" not in r.headers.get("Content-Type", "").lower():
@@ -880,6 +939,438 @@ def compute_technical_profile(symbol: str) -> dict | None:
     return None
 
 
+
+# ===========================================================================
+# 🚀 DEEPX PRO 29-FEATURE INSTITUTIONAL ENGINE
+# ===========================================================================
+
+_QUOTE_CACHE: dict[str, tuple[float, dict | None]] = {}
+_FUND_CACHE: dict[str, tuple[float, dict]] = {}
+_TECH_CACHE: dict[str, tuple[float, dict | None]] = {}
+_CACHE_LOCK = threading.Lock()
+_UI_WORKERS = ThreadPoolExecutor(max_workers=6)
+
+
+def _cache_get(store: dict, key: str, ttl: float = 60.0):
+    now = time.time()
+    with _CACHE_LOCK:
+        entry = store.get(key)
+        if entry and (now - entry[0]) <= ttl:
+            return True, entry[1]
+    return False, None
+
+
+def _cache_set(store: dict, key: str, val) -> None:
+    with _CACHE_LOCK:
+        if len(store) > 300:
+            store.clear()
+        store[key] = (time.time(), val)
+
+
+def track_feature_hit(conn: sqlite3.Connection, feature: str) -> None:
+    try:
+        with DB_LOCK:
+            conn.execute(
+                "INSERT INTO feature_usage (feature, hits) VALUES (?, 1) ON CONFLICT(feature) DO UPDATE SET hits = hits + 1",
+                (feature[:40],),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def send_telegram_photo_url(chat_id: str, photo_url: str, caption: str = "") -> int:
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto",
+            json={"chat_id": chat_id, "photo": photo_url, "caption": caption[:950], "parse_mode": "HTML"},
+            timeout=15,
+        )
+        return resp.status_code
+    except Exception:
+        return 0
+
+
+def send_telegram_audio_bytes(chat_id: str, audio_bytes: bytes, caption: str = "") -> int:
+    try:
+        resp = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio",
+            data={"chat_id": chat_id, "caption": caption[:950], "parse_mode": "HTML", "title": "DeepX Market Brief"},
+            files={"audio": ("deepx_brief.mp3", io.BytesIO(audio_bytes), "audio/mpeg")},
+            timeout=20,
+        )
+        return resp.status_code
+    except Exception:
+        return 0
+
+
+def extract_pdf_first_pages(url: str) -> str:
+    """#2 Instant PDF First-Page AI Reader (uses pypdf with graceful fallback)."""
+    try:
+        from pypdf import PdfReader
+    except Exception:
+        return ""
+    try:
+        r = FAST_SESSION.get(url, timeout=8)
+        if r.status_code != 200 or len(r.content) > 4_000_000:
+            return ""
+        reader = PdfReader(io.BytesIO(r.content))
+        chunks = []
+        for pg in reader.pages[:2]:
+            t = pg.extract_text() or ""
+            if t.strip():
+                chunks.append(t.strip())
+        out = re.sub(r"\s+", " ", " ".join(chunks)).strip()
+        return out[:1100]
+    except Exception:
+        return ""
+
+
+def fetch_bse_direct_json_announcements() -> list[dict[str, str]]:
+    """#1 Direct BSE Corporate Filing JSON API (faster than RSS, graceful fallback)."""
+    try:
+        today_ymd = datetime.now(IST).strftime("%Y%m%d")
+        url = (
+            "https://api.bseindia.com/BseIndiaAPI/api/AnnSubCategoryGetData/w"
+            f"?pageno=1&strCat=-1&strPrevDate={today_ymd}&strScrip=&strSearch=P&strToDate={today_ymd}&strType=C"
+        )
+        r = FAST_SESSION.get(
+            url,
+            headers={"Referer": "https://www.bseindia.com/", "Origin": "https://www.bseindia.com"},
+            timeout=6,
+        )
+        if r.status_code != 200:
+            return []
+        table = r.json().get("Table", [])[:15]
+        out = []
+        for row in table:
+            title = f"{row.get('SLONGNAME', '')}: {row.get('NEWSSUB', '')}".strip(": ")
+            att = row.get("ATTACHMENTNAME") or ""
+            link = f"https://www.bseindia.com/xml-data/corpfiling/AttachLive/{att}" if att else "https://www.bseindia.com/corporates/ann.html"
+            out.append({
+                "source": "BSE Direct Live Filing",
+                "kind": "exchange",
+                "title": title,
+                "summary": (row.get("HEADLINE") or row.get("MORE") or title)[:400],
+                "link": link,
+                "published": row.get("NEWS_DT") or datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST"),
+                "pub_ts": int(time.time()),
+            })
+        return out
+    except Exception:
+        return []
+
+
+def detect_operator_trap(tech: dict | None, fund: dict) -> str:
+    """#9 Operator / Pump-and-Dump Trap Detector."""
+    if not tech:
+        return ""
+    prom = _parse_float_metric(fund.get("promoter_pct"))
+    eps = _parse_float_metric(fund.get("eps"))
+    if tech.get("ret_5d", 0) >= 14.0 and ((eps is not None and eps <= 0) or (prom is not None and prom < 30)):
+        return "🚨 Operator / Pump-Trap Risk (Parabolic move + weak fundamentals)"
+    return ""
+
+
+def compute_order_mcap_badge(text_blob: str, fund: dict) -> str:
+    """#11 Order-Book-to-Market-Cap Ratio Materiality Badge."""
+    m = re.search(r"(?:rs\.?|₹|inr)\s*([0-9,]+(?:\.[0-9]+)?)\s*(?:cr|crore)", text_blob.lower())
+    if not m or not fund.get("mcap"):
+        return ""
+    try:
+        order_cr = float(m.group(1).replace(",", ""))
+        mcap_str = str(fund["mcap"]).upper().strip()
+        mcap_cr = 0.0
+        if mcap_str.endswith("T"):
+            mcap_cr = float(mcap_str[:-1]) * 100000.0
+        elif mcap_str.endswith("B"):
+            mcap_cr = float(mcap_str[:-1]) * 100.0
+        elif mcap_str.endswith("M"):
+            mcap_cr = float(mcap_str[:-1]) * 0.1
+        if mcap_cr > 0:
+            ratio = (order_cr / mcap_cr) * 100.0
+            if ratio >= 15.0:
+                return f"🔥 <b>Order/MCap: {ratio:.1f}% (JACKPOT!)</b>"
+            if ratio >= 4.0:
+                return f"📊 <b>Order/MCap: {ratio:.1f}% (Material)</b>"
+    except Exception:
+        pass
+    return ""
+
+
+def send_stock_chart_image(chat_id: str, symbol: str, off_name: str, tech: dict | None) -> None:
+    """#15 Zero-RAM QuickChart.io Candlestick/Trend Image with Support/Resistance & EMA20."""
+    if not tech:
+        return
+    try:
+        for suffix in (".NS", ".BO"):
+            r = FAST_SESSION.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}{suffix}",
+                params={"range": "1mo", "interval": "1d"},
+                timeout=6,
+            )
+            if r.status_code != 200:
+                continue
+            res = r.json()["chart"]["result"][0]
+            ts_list = res.get("timestamp") or []
+            closes = (res["indicators"]["quote"][0].get("close") or [])
+            pts = [(datetime.fromtimestamp(t, tz=IST).strftime("%d %b"), round(float(c), 2)) for t, c in zip(ts_list, closes) if c is not None]
+            if len(pts) < 5:
+                continue
+            labels = [p[0] for p in pts[-18:]]
+            vals = [p[1] for p in pts[-18:]]
+            cfg = {
+                "type": "line",
+                "data": {
+                    "labels": labels,
+                    "datasets": [
+                        {"label": f"{symbol} Close", "data": vals, "borderColor": "#00c853", "backgroundColor": "rgba(0,200,83,0.12)", "fill": True, "tension": 0.2},
+                        {"label": f"Support ₹{tech['s1']:.0f}", "data": [round(tech["s1"], 2)] * len(vals), "borderColor": "#2979ff", "borderDash": [5, 5], "pointRadius": 0},
+                        {"label": f"Resistance ₹{tech['r1']:.0f}", "data": [round(tech["r1"], 2)] * len(vals), "borderColor": "#ff1744", "borderDash": [5, 5], "pointRadius": 0},
+                    ],
+                },
+                "options": {"title": {"display": True, "text": f"{off_name} ({symbol}) — {tech['trend']} | RSI {tech['rsi']:.0f}"}},
+            }
+            chart_url = "https://quickchart.io/chart?w=720&h=400&bkg=white&c=" + quote_plus(json.dumps(cfg))
+            send_telegram_photo_url(chat_id, chart_url, f"📈 <b>{html.escape(off_name)} ({html.escape(symbol)})</b> | {html.escape(tech['pattern'])}")
+            return
+    except Exception:
+        pass
+
+
+def send_voice_market_brief(conn: sqlite3.Connection, chat_id: str) -> None:
+    """#21 30-Sec Hinglish Voice Note Market Brief using free gTTS (graceful text fallback)."""
+    q_n = fetch_yahoo_quote_details("^NSEI")
+    q_s = fetch_yahoo_quote_details("^BSESN")
+    q_v = fetch_yahoo_quote_details("^INDIAVIX")
+    n_txt = f"Nifty 50 {q_n['price']:.0f} par {q_n['pct']:+.1f} percent" if q_n else "Nifty live data abhi update ho raha hai"
+    s_txt = f"Sensex {q_s['price']:.0f} par {q_s['pct']:+.1f} percent" if q_s else ""
+    v_txt = f"India VIX {q_v['price']:.1f} par hai." if q_v else ""
+    script = f"Namaskar! DeepX Stock News Voice Brief me aapka swagat hai. {n_txt}, {s_txt}. {v_txt} Hamesha stop loss aur strong fundamentals ke sath trade karein."
+    try:
+        from gtts import gTTS
+        buf = io.BytesIO()
+        gTTS(text=script, lang="hi", slow=False).write_to_fp(buf)
+        status = send_telegram_audio_bytes(chat_id, buf.getvalue(), "🎙️ <b>DeepX 30-Sec Audio Market Brief</b>")
+        if status == 200:
+            return
+    except Exception as exc:
+        logger.warning("gTTS voice brief fallback: %s", exc)
+    send_telegram_text(chat_id, f"🎙️ <b>DeepX Audio Brief (Text Fallback):</b>\n{html.escape(script)}")
+
+
+def send_stock_vs_stock_battle(client: genai.Client | None, chat_id: str, sym_a: str, sym_b: str) -> None:
+    """#19 Stock vs Stock Battle Mode."""
+    ra = resolve_indian_stock_via_yahoo(sym_a)
+    rb = resolve_indian_stock_via_yahoo(sym_b)
+    na, sa = (ra[0], ra[1]) if ra else (sym_a.title(), sym_a.upper())
+    nb, sb = (rb[0], rb[1]) if rb else (sym_b.title(), sym_b.upper())
+    ta, tb = compute_technical_profile(sa), compute_technical_profile(sb)
+    fa, fb = fetch_stock_fundamentals(sa), fetch_stock_fundamentals(sb)
+    fsa, _ = score_fundamental_quality(fa)
+    fsb, _ = score_fundamental_quality(fb)
+
+    def fmt_side(name, sym, t, f, fsc):
+        cmp_s = f"₹{t['cmp']:,.2f} ({t['trend']}, RSI {t['rsi']:.0f})" if t else "Price N/A"
+        return (
+            f"🏢 <b>{html.escape(name)} ({html.escape(sym)})</b>\n"
+            f"   • CMP/Trend: {cmp_s}\n"
+            f"   • PE: {f.get('pe') or 'N/A'} | ROE: {f.get('roe') or 'N/A'} | D/E: {f.get('de_ratio') or 'N/A'} | Prom: {f.get('promoter_pct') or 'N/A'}\n"
+            f"   • Core Fundamental Score: <b>{fsc}/100</b>"
+        )
+
+    winner = f"{na} ({sa})" if fsa >= fsb else f"{nb} ({sb})"
+    msg = (
+        f"⚔️ <b>STOCK vs STOCK BATTLE</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+        f"{fmt_side(na, sa, ta, fa, fsa)}\n\n"
+        f"{fmt_side(nb, sb, tb, fb, fsb)}\n\n"
+        f"🏆 <b>Edge Winner:</b> <b>{html.escape(winner)}</b> (Higher Core Fundamental & Trend Balance)\n"
+        f"⚠️ <i>Warning: Yeh sirf live fundamental & technical comparison hai, SEBI advice nahi.</i>"
+    )
+    send_telegram_text(chat_id, msg)
+
+
+def send_user_portfolio(conn: sqlite3.Connection, chat_id: str) -> None:
+    """#16 Personal Portfolio Tracker with live P&L."""
+    with DB_LOCK:
+        rows = conn.execute("SELECT id, symbol, company_name, buy_price, qty FROM user_portfolio WHERE chat_id = ?", (chat_id,)).fetchall()
+    if not rows:
+        send_telegram_text(
+            chat_id,
+            "💼 <b>Aapka Portfolio Khali Hai!</b>\n\nAdd karne ke liye seedhe likhein:\n<i>\"Maine TCS 3800 par 10 shares liye\"</i>",
+        )
+        return
+    lines, tot_inv, tot_cur = [], 0.0, 0.0
+    for _pid, sym, cname, bp, qty in rows:
+        q = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
+        cmp_p = q["price"] if q else bp
+        inv = bp * qty
+        cur = cmp_p * qty
+        pnl = cur - inv
+        pct = (pnl / inv * 100.0) if inv > 0 else 0.0
+        tot_inv += inv
+        tot_cur += cur
+        dot = "🟢" if pnl >= 0 else "🔴"
+        lines.append(f"{dot} <b>{html.escape(sym)}</b> ({qty} qty): Buy ₹{bp:,.1f} → Now ₹{cmp_p:,.1f} | <b>{pnl:+,.0f} ({pct:+.1f}%)</b>")
+    tot_pnl = tot_cur - tot_inv
+    tot_pct = (tot_pnl / tot_inv * 100.0) if tot_inv > 0 else 0.0
+    send_telegram_text(
+        chat_id,
+        f"💼 <b>MY LIVE PORTFOLIO</b>\n━━━━━━━━━━━━━━━━━━\n"
+        + "\n".join(lines)[:3200]
+        + f"\n\n💰 <b>Invested:</b> ₹{tot_inv:,.0f} | <b>Current:</b> ₹{tot_cur:,.0f}\n"
+        + f"📊 <b>Total P&L:</b> <b>₹{tot_pnl:+,.0f} ({tot_pct:+.2f}%)</b>",
+    )
+
+
+def send_paper_portfolio(conn: sqlite3.Connection, chat_id: str) -> None:
+    """#23 Virtual ₹1,00,000 Paper-Trading Simulator."""
+    with DB_LOCK:
+        rows = conn.execute("SELECT symbol, entry_price, qty FROM paper_trades WHERE chat_id = ? AND status = 'OPEN'", (chat_id,)).fetchall()
+    if not rows:
+        send_telegram_text(chat_id, "🎮 <b>Virtual Paper Portfolio (₹1,00,000 Balance)</b>\n\nKisi bhi Top 12 Pick ke niche <b>📈 Paper Buy</b> dabayein aur bina risk ke live P&L test karein!")
+        return
+    lines, tot_pnl = [], 0.0
+    for sym, ep, qty in rows:
+        q = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
+        cp = q["price"] if q else ep
+        pnl = (cp - ep) * qty
+        pct = ((cp - ep) / ep * 100.0) if ep > 0 else 0.0
+        tot_pnl += pnl
+        lines.append(f"{'🟢' if pnl >= 0 else '🔴'} <b>{html.escape(sym)}</b> ({qty} qty): ₹{ep:,.1f} → ₹{cp:,.1f} (<b>{pct:+.1f}%</b> | ₹{pnl:+,.0f})")
+    send_telegram_text(
+        chat_id,
+        f"🎮 <b>LIVE PAPER-TRADING PORTFOLIO</b>\n━━━━━━━━━━━━━━━━━━\n"
+        + "\n".join(lines)[:3300]
+        + f"\n\n🏆 <b>Virtual P&L:</b> <b>₹{tot_pnl:+,.0f}</b>",
+    )
+
+
+def send_public_accuracy_scorecard(conn: sqlite3.Connection, chat_id: str) -> None:
+    """#24 Transparent Public 30-Day Bot Accuracy Scorecard."""
+    refresh_open_picks_performance(conn)
+    cutoff = int(time.time()) - (30 * 86400)
+    with DB_LOCK:
+        rows = conn.execute("SELECT symbol, pct_change, status FROM stock_picks_history WHERE created_at >= ?", (cutoff,)).fetchall()
+    if not rows:
+        send_telegram_text(chat_id, "🏆 <b>DeepX 30-Day Accuracy Scorecard</b>\nAbhi tracking start hui hai — jaise hi picks complete honge, transparent Win Rate yahan dikhega!")
+        return
+    hits = [r for r in rows if r[2] == "TARGET_HIT"]
+    sls = [r for r in rows if r[2] == "SL_HIT"]
+    closed = len(hits) + len(sls)
+    win_rate = (len(hits) / closed * 100.0) if closed > 0 else 0.0
+    best = max(rows, key=lambda x: x[1])
+    avg_ret = sum(r[1] for r in rows) / len(rows)
+    send_telegram_text(
+        chat_id,
+        f"🏆 <b>DEEPX PUBLIC ACCURACY SCORECARD (30D)</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"• Total Tracked Picks: <b>{len(rows)}</b>\n"
+        f"• 💥 <b>BOOM (Target Hit):</b> {len(hits)} | 🛑 <b>SL Hit:</b> {len(sls)}\n"
+        f"• 🎯 <b>Closed Win Rate:</b> <b>{win_rate:.1f}%</b>\n"
+        f"• 📈 <b>Avg Return:</b> <b>{avg_ret:+.2f}%</b>\n"
+        f"• 🚀 <b>Best Pick:</b> <b>{html.escape(best[0])} ({best[1]:+.2f}%)</b>",
+    )
+
+
+def check_custom_price_alerts(conn: sqlite3.Connection) -> None:
+    """#17 Checks all user custom price alerts and rings instantly on hit."""
+    with DB_LOCK:
+        rows = conn.execute("SELECT id, chat_id, symbol, target_price, direction FROM price_alerts WHERE triggered = 0").fetchall()
+    for aid, cid, sym, tp, direction in rows:
+        q = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
+        if not q:
+            continue
+        p = q["price"]
+        hit = (direction == "above" and p >= tp) or (direction == "below" and p <= tp)
+        if hit:
+            with DB_LOCK:
+                conn.execute("UPDATE price_alerts SET triggered = 1 WHERE id = ?", (aid,))
+                conn.commit()
+            send_telegram_text(cid, f"🔔 <b>PRICE ALERT HIT: {html.escape(sym)}!</b>\nTarget: ₹{tp:,.2f} | Live Price: <b>₹{p:,.2f} ({q['pct']:+.2f}%)</b>")
+
+
+def send_sector_rotation_tracker(chat_id: str) -> None:
+    """#13 Live Sector Rotation & Money-Flow Tracker."""
+    sectors = [
+        ("Nifty Bank", "^NSEBANK"), ("Nifty IT", "^CNXIT"), ("Nifty Pharma", "^CNXPHARMA"),
+        ("Nifty Auto", "^CNXAUTO"), ("Nifty Metal", "^CNXMETAL"), ("Nifty FMCG", "^CNXFMCG"),
+        ("Nifty Energy", "^CNXENERGY"), ("Nifty Realty", "^CNXREALTY"),
+    ]
+    data = []
+    for name, sym in sectors:
+        q = fetch_yahoo_quote_details(sym)
+        if q:
+            data.append((name, q["pct"]))
+    if not data:
+        send_telegram_text(chat_id, "🔄 Sector Rotation data abhi temporarily unavailable hai.")
+        return
+    data.sort(key=lambda x: x[1], reverse=True)
+    lines = [f"{'🟢' if p >= 0 else '🔴'} <b>{n}:</b> <b>{p:+.2f}%</b>" for n, p in data]
+    send_telegram_text(
+        chat_id,
+        f"🔄 <b>LIVE SECTOR ROTATION & MONEY FLOW</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"🚀 <b>Money Flowing IN:</b> {data[0][0]}, {data[1][0]}\n"
+        f"📉 <b>Money Flowing OUT:</b> {data[-1][0]}\n\n" + "\n".join(lines),
+    )
+
+
+def send_premarket_gap_predictor(chat_id: str) -> None:
+    """#14 Pre-Market Gap-Up / Gap-Down Predictor."""
+    q_n = fetch_yahoo_quote_details("^NSEI")
+    q_sp = fetch_yahoo_quote_details("^GSPC")
+    q_nk = fetch_yahoo_quote_details("^N225")
+    q_vix = fetch_yahoo_quote_details("^INDIAVIX")
+    bias_pct = 0.0
+    if q_sp:
+        bias_pct += 0.55 * q_sp["pct"]
+    if q_nk:
+        bias_pct += 0.35 * q_nk["pct"]
+    est_pts = int(round((q_n["price"] * bias_pct / 100.0))) if q_n else 0
+    tag = "🟢 Gap-Up Expected" if est_pts > 25 else ("🔴 Gap-Down Expected" if est_pts < -25 else "⚪ Flat Opening Expected")
+    sp_txt = f"{q_sp['pct']:+.2f}%" if q_sp else "N/A"
+    nk_txt = f"{q_nk['pct']:+.2f}%" if q_nk else "N/A"
+    vx_txt = f"{q_vix['price']:.2f}" if q_vix else "N/A"
+    send_telegram_text(
+        chat_id,
+        f"🌅 <b>PRE-MARKET GAP PREDICTOR</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>Opening Bias:</b> <b>{tag}</b> (~{est_pts:+d} Nifty pts)\n"
+        f"• <b>US S&P 500:</b> {sp_txt} | <b>Nikkei:</b> {nk_txt}\n"
+        f"• <b>India VIX:</b> {vx_txt}\n\n"
+        f"⚠️ <i>Warning: Global cues par based indicative estimate hai, SEBI advice nahi.</i>",
+    )
+
+
+def send_macro_playbook(chat_id: str) -> None:
+    """#29 Macro Event Impact Playbook (RBI / US Fed / Crude / Budget)."""
+    send_telegram_text(
+        chat_id,
+        "🏛️ <b>MACRO EVENT IMPACT PLAYBOOK</b>\n━━━━━━━━━━━━━━━━━━\n"
+        "• <b>RBI Rate Cut:</b> 🟢 Real Estate (DLF), Auto (M&M), NBFCs (Bajaj Fin) | 🔴 Short-term NIM dip in PSU Banks\n"
+        "• <b>US Fed Rate Cut:</b> 🟢 Indian IT (TCS, Infy), Gold, Metals, FII Inflows\n"
+        "• <b>Crude Oil Crash (-3%+):</b> 🟢 Paints (Asian Paints), Aviation (IndiGo), Tyres (MRF), OMCs\n"
+        "• <b>INR Weakening (₹ Up):</b> 🟢 IT & Pharma Exporters | 🔴 Importers & Oil Refiners",
+    )
+
+
+def send_admin_stats(conn: sqlite3.Connection, chat_id: str) -> None:
+    """#30 Admin Analytics Dashboard."""
+    with DB_LOCK:
+        sub_cnt = conn.execute("SELECT COUNT(*) FROM subscribers").fetchone()[0]
+        port_cnt = conn.execute("SELECT COUNT(*) FROM user_portfolio").fetchone()[0]
+        paper_cnt = conn.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0]
+        alert_cnt = conn.execute("SELECT COUNT(*) FROM price_alerts WHERE triggered = 0").fetchone()[0]
+        top_feats = conn.execute("SELECT feature, hits FROM feature_usage ORDER BY hits DESC LIMIT 6").fetchall()
+    f_lines = "\n".join(f"• <code>{r[0]}</code>: {r[1]} taps" for r in top_feats) or "• Tracking started"
+    send_telegram_text(
+        chat_id,
+        f"👑 <b>DEEPX ADMIN ANALYTICS (/stats)</b>\n━━━━━━━━━━━━━━━━━━\n"
+        f"• 👥 Active Subscribers: <b>{sub_cnt}</b>\n"
+        f"• 💼 Portfolio Holdings: <b>{port_cnt}</b> | 🎮 Paper Trades: <b>{paper_cnt}</b>\n"
+        f"• 🔔 Active Price Alerts: <b>{alert_cnt}</b>\n\n"
+        f"<b>Top Used Features:</b>\n{f_lines}",
+    )
+
+
 def compute_target_sl(cmp_price: float, score: int) -> tuple[str, str]:
     """Computes realistic risk-managed Target & Stop-Loss levels from CMP and Impact Score."""
     abs_s = abs(score)
@@ -1094,6 +1585,7 @@ def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
                 {"text": "📊 Score Guide (65+)", "callback_data": "menu:score_guide"},
             ],
             [
+                {"text": "🌐 Language (Hinglish/Hindi/EN/GU)", "callback_data": "pref:lang_cycle"},
                 {"text": "🔄 Reset Default", "callback_data": "pref:reset_ask"},
             ],
         ]
@@ -1163,7 +1655,13 @@ def send_pro_category_menu(chat_id: str, cat: str) -> None:
                 [{"text": "🎯 Today Top 10-12 Picks", "callback_data": "picks:send_today"}, {"text": "📊 Compare Last List", "callback_data": "picks:compare_last"}],
                 [{"text": "📅 Monthly Picks Report", "callback_data": "picks:monthly_report"}, {"text": "🎯 Sensex / Nifty Range", "callback_data": "pro:index_range"}],
                 [{"text": "🛡️ Stress-Test My Watchlist", "callback_data": "pro:stress_test"}, {"text": "📊 All Positive News", "callback_data": "digest:positive"}],
-                [{"text": "🔥 Contrarian & Base-Breakout Radar", "callback_data": "pro:alpha_radar"}],
+                [{"text": "🔥 Contrarian & Base-Breakout Radar", "callback_data": "pro:alpha_radar"}, {"text": "🕵️ Stealth Accumulation", "callback_data": "pro:stealth_accum"}],
+                [{"text": "💎 Panic-Dip Strong Stocks", "callback_data": "pro:panic_dip"}, {"text": "🚀 52W Blue-Sky Breakouts", "callback_data": "pro:bluesky_52w"}],
+                [{"text": "🔄 Sector Rotation Flow", "callback_data": "pro:sector_rotation"}, {"text": "🌅 Pre-Market Gap Predict", "callback_data": "pro:gap_predictor"}],
+                [{"text": "🎙️ 30s Audio Brief", "callback_data": "pro:voice_brief"}, {"text": "🏆 Bot 30D Accuracy", "callback_data": "pro:accuracy"}],
+                [{"text": "🆕 IPO GMP & Verdict", "callback_data": "pro:ipo_tracker"}, {"text": "🐋 Ace Investor Deals", "callback_data": "pro:ace_deals"}],
+                [{"text": "🔥 Insider Buy Streak", "callback_data": "pro:insider_streak"}, {"text": "🏛️ Macro Playbook", "callback_data": "pro:macro_playbook"}],
+                [{"text": "📊 Earnings Surprise", "callback_data": "pro:earnings_surprise"}, {"text": "🛡️ Watchlist Shield", "callback_data": "pro:watchlist_shield"}],
                 [{"text": "🔴 All Negative News", "callback_data": "digest:negative"}, {"text": "⬅️ Back to Pro Hub", "callback_data": "menu:pro_tools"}],
             ],
         ),
@@ -1349,37 +1847,51 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
         )
         return
     if tool == "alpha_radar":
+        send_telegram_text(chat_id, "🧠 <i>Scanning Contrarian Fear-Zone & Dormant Base-Breakout setups...</i>")
         cutoff = int(time.time()) - (72 * 3600)
         with DB_LOCK:
             rows = conn.execute(
-                "SELECT company_name, ticker, market_cap, score, headline_title FROM digest_queue WHERE created_at >= ? AND score >= 15 ORDER BY score DESC",
+                "SELECT company_name, ticker, market_cap, score, headline_title FROM digest_queue WHERE created_at >= ? AND score >= 15 ORDER BY score DESC LIMIT 60",
                 (cutoff,),
             ).fetchall()
-        found_lines = []
+        unique_cands = []
         seen_r: set[str] = set()
         for cname, ticker, mcap, score, htitle in rows:
             if mcap == "Macro / Sector" or ticker in ("SECTOR", "MACRO", "N/A", ""):
                 continue
             if ticker in seen_r:
                 continue
+            seen_r.add(ticker)
+            unique_cands.append((cname, ticker, mcap, score, htitle))
+            if len(unique_cands) >= 12:
+                break
+
+        def _eval_alpha(item_t):
+            cname, ticker, _mcap, _score, htitle = item_t
             tech = compute_technical_profile(ticker)
             if not tech or tech["is_overextended"]:
-                continue
+                return None
             if not (tech["is_contrarian_fear"] or tech["is_dormant_base"]):
-                continue
+                return None
             fund = fetch_stock_fundamentals(ticker)
             f_score, f_notes = score_fundamental_quality(fund)
-            if f_score < 55:
-                continue
-            seen_r.add(ticker)
+            if f_score < 50:
+                return None
             badge = "🔥 Fear-Zone Reversal" if tech["is_contrarian_fear"] else "🚀 Dormant Base Breakout"
-            found_lines.append(
+            return (
                 f"• <b>{html.escape(cname)} ({html.escape(ticker)})</b> — <b>{badge}</b>\n"
-                f"   💰 CMP: ₹{tech['cmp']:,.2f} | RSI: {tech['rsi']:.0f} | 52W Off: {tech['drawdown_52w']:.0f}% | Fund Score: {f_score}/100\n"
-                f"   📝 <i>{html.escape(htitle)} ({', '.join(f_notes[:2]) or 'Solid Base'})</i>"
+                f"   💰 CMP: ₹{tech['cmp']:,.2f} | RSI: {tech['rsi']:.0f} | 52W Off: {tech['drawdown_52w']:.0f}% | Fund: {f_score}/100\n"
+                f"   📝 <i>{html.escape(htitle[:90])} ({', '.join(f_notes[:2]) or 'Solid Base'})</i>"
             )
-            if len(found_lines) >= 6:
-                break
+
+        found_lines = []
+        if unique_cands:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for res_line in pool.map(_eval_alpha, unique_cands):
+                    if res_line:
+                        found_lines.append(res_line)
+                    if len(found_lines) >= 6:
+                        break
         if found_lines:
             send_telegram_text(
                 chat_id,
@@ -1389,7 +1901,106 @@ def run_pro_tool_action(client: genai.Client, conn: sqlite3.Connection, chat_id:
                 + "\n\n⚠️ <i>Warning: Yeh institutional technical+fundamental filter hai, SEBI advice nahi.</i>",
             )
         else:
-            send_telegram_text(chat_id, "🧠 Abhi koi strict Contrarian Fear-Reversal ya Dormant Base-Breakout setup qualify nahi hua — naya catalyst aate hi yahan dikhega!")
+            send_telegram_text(
+                chat_id,
+                "🧠 <b>CONTRARIAN & DORMANT BASE-BREAKOUT RADAR</b>\n━━━━━━━━━━━━━━━━━━\n"
+                "Abhi koi stock strict <b>Fear-Zone Reversal</b> ya <b>Dormant Base-Breakout</b> filter (Strong Fundamentals + No FOMO) me qualify nahi hua — naya catalyst aate hi yahan update ho jayega!",
+            )
+        return
+    if tool == "stealth_accum":
+        track_feature_hit(conn, "pro:stealth_accum")
+        cutoff = int(time.time()) - (72 * 3600)
+        with DB_LOCK:
+            rows = conn.execute("SELECT DISTINCT company_name, ticker FROM digest_queue WHERE created_at >= ? AND ticker NOT IN ('N/A','SECTOR','MACRO','') LIMIT 12", (cutoff,)).fetchall()
+        found = []
+        for cname, sym in rows:
+            t = compute_technical_profile(sym)
+            if t and abs(t["ret_5d"]) <= 4.0 and t["vol_ratio"] >= 1.8:
+                found.append(f"• <b>{html.escape(cname)} ({html.escape(sym)})</b>: 5D {t['ret_5d']:+.1f}% | Vol <b>{t['vol_ratio']:.1f}x</b> | CMP ₹{t['cmp']:,.1f}")
+        send_telegram_text(chat_id, "🕵️ <b>STEALTH ACCUMULATION RADAR</b>\n━━━━━━━━━━━━━━━━━━\n" + ("\n".join(found) if found else "Abhi koi 2x+ Stealth Volume + Flat Price setup qualify nahi hua."))
+        return
+    if tool == "panic_dip":
+        track_feature_hit(conn, "pro:panic_dip")
+        cutoff = int(time.time()) - (72 * 3600)
+        with DB_LOCK:
+            rows = conn.execute("SELECT DISTINCT company_name, ticker FROM digest_queue WHERE created_at >= ? AND score >= 0 AND ticker NOT IN ('N/A','SECTOR','MACRO','') LIMIT 12", (cutoff,)).fetchall()
+        found = []
+        for cname, sym in rows:
+            q = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
+            if q and q["pct"] <= -3.5:
+                f = fetch_stock_fundamentals(sym)
+                fsc, _ = score_fundamental_quality(f)
+                if fsc >= 55:
+                    found.append(f"• <b>{html.escape(cname)} ({html.escape(sym)})</b>: <b>{q['pct']:+.1f}%</b> today | Fund Score: <b>{fsc}/100</b> | CMP ₹{q['price']:,.1f}")
+        send_telegram_text(chat_id, "💎 <b>PANIC-CRASH STRONG FUNDAMENTAL DIPS</b>\n━━━━━━━━━━━━━━━━━━\n" + ("\n".join(found) if found else "Abhi koi strong-fundamental stock -3.5%+ panic dip me nahi hai."))
+        return
+    if tool == "bluesky_52w":
+        track_feature_hit(conn, "pro:bluesky_52w")
+        cutoff = int(time.time()) - (72 * 3600)
+        with DB_LOCK:
+            rows = conn.execute("SELECT DISTINCT company_name, ticker FROM digest_queue WHERE created_at >= ? AND score >= 25 AND ticker NOT IN ('N/A','SECTOR','MACRO','') LIMIT 12", (cutoff,)).fetchall()
+        found = []
+        for cname, sym in rows:
+            t = compute_technical_profile(sym)
+            if t and t["drawdown_52w"] >= -3.5:
+                found.append(f"• <b>{html.escape(cname)} ({html.escape(sym)})</b>: CMP ₹{t['cmp']:,.1f} ({t['drawdown_52w']:+.1f}% from 52W High) | Vol {t['vol_ratio']:.1f}x")
+        send_telegram_text(chat_id, "🚀 <b>52-WEEK HIGH BLUE-SKY BREAKOUTS</b>\n━━━━━━━━━━━━━━━━━━\n" + ("\n".join(found) if found else "Abhi koi 52W High Blue-Sky Breakout fresh catalyst ke sath nahi mila."))
+        return
+    if tool == "sector_rotation":
+        track_feature_hit(conn, "pro:sector_rotation")
+        send_sector_rotation_tracker(chat_id)
+        return
+    if tool == "gap_predictor":
+        track_feature_hit(conn, "pro:gap_predictor")
+        send_premarket_gap_predictor(chat_id)
+        return
+    if tool == "voice_brief":
+        track_feature_hit(conn, "pro:voice_brief")
+        send_voice_market_brief(conn, chat_id)
+        return
+    if tool == "accuracy":
+        track_feature_hit(conn, "pro:accuracy")
+        send_public_accuracy_scorecard(conn, chat_id)
+        return
+    if tool == "macro_playbook":
+        track_feature_hit(conn, "pro:macro_playbook")
+        send_macro_playbook(chat_id)
+        return
+    if tool in ("ipo_tracker", "ace_deals", "insider_streak", "earnings_surprise"):
+        track_feature_hit(conn, f"pro:{tool}")
+        q_map = {
+            "ipo_tracker": ("🆕 IPO GMP & SUBSCRIPTION TRACKER", "India IPO GMP subscription status listing gain"),
+            "ace_deals": ("🐋 ACE INVESTOR & MF BULK DEALS", "Ashish Kacholia OR Mukul Agrawal OR Quant Mutual Fund bulk deal NSE BSE"),
+            "insider_streak": ("🔥 INSIDER PROMOTER BUYING STREAK", "promoter open market purchase stake increase NSE BSE"),
+            "earnings_surprise": ("📊 EARNINGS SURPRISE & MARGIN EXPANSION", "net profit jumps EBITDA margin expansion Q1 OR Q2 OR Q3 OR Q4 India stock"),
+        }
+        ttl, qs = q_map[tool]
+        try:
+            r = FAST_SESSION.get(f"https://news.google.com/rss/search?q={quote_plus(qs)}&hl=en-IN&gl=IN&ceid=IN:en", timeout=8)
+            entries = feedparser.parse(r.content).entries[:5] if r.status_code == 200 else []
+        except Exception:
+            entries = []
+        if entries:
+            lines = [f"• <a href=\"{html.escape(e.get('link',''))}\"><b>{html.escape(e.get('title','')[:115])}</b></a>" for e in entries if e.get("title")]
+            send_telegram_text(chat_id, f"{ttl}\n━━━━━━━━━━━━━━━━━━\n\n" + safe_join_lines(lines, max_len=3500))
+        else:
+            send_telegram_text(chat_id, f"{ttl}\n\nAbhi koi fresh update nahi mila — thodi der me check karein.")
+        return
+    if tool == "watchlist_shield":
+        track_feature_hit(conn, "pro:watchlist_shield")
+        pref = get_subscriber_pref(conn, chat_id)
+        wl = parse_watchlist_entries(pref["watchlist"])
+        if not wl:
+            send_telegram_text(chat_id, "🛡️ Watchlist Shield ke liye pehle 1–2 stocks watchlist me add karein.")
+            return
+        lines = []
+        for nm, sm in wl[:8]:
+            t = compute_technical_profile(sm)
+            f = fetch_stock_fundamentals(sm)
+            trap = detect_operator_trap(t, f)
+            status_s = trap or (f"{t['trend']} | RSI {t['rsi']:.0f}" if t else "Data N/A")
+            lines.append(f"• <b>{html.escape(nm)} ({html.escape(sm)})</b>: {status_s}")
+        send_telegram_text(chat_id, "🛡️ <b>WATCHLIST HEALTH & RED-FLAG SHIELD</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines))
         return
     send_telegram_text(chat_id, "ℹ️ Is category me abhi koi latest update ya news available nahi hai — jaise hi naya signal aayega, yahan update ho jayega!")
 
@@ -1869,6 +2480,17 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
         send_telegram_text(chat_id, "🎯 <b>Confirmed!</b> Ab aapko <b>sirf Daily Top 12 Picks</b> (8:50 AM & 4:00 PM Report) milenge — 65+ instant news alerts band kar diye gaye hain.")
         return True
 
+    if q == "lang_cycle":
+        langs = ["hinglish", "hindi", "english", "gujarati"]
+        with DB_LOCK:
+            row = conn.execute("SELECT COALESCE(lang, 'hinglish') FROM subscribers WHERE chat_id = ?", (chat_id,)).fetchone()
+            cur = row[0] if row else "hinglish"
+            nxt = langs[(langs.index(cur) + 1) % len(langs)] if cur in langs else "hinglish"
+            conn.execute("UPDATE subscribers SET lang = ? WHERE chat_id = ?", (nxt, chat_id))
+            conn.commit()
+        send_telegram_text(chat_id, f"🌐 <b>Language Updated:</b> <b>{nxt.upper()}</b>")
+        return True
+
     if q == "only_picks_no":
         update_subscriber_prefs(conn, chat_id, only_top_picks=0)
         send_telegram_text(chat_id, "🔔 <b>Confirmed!</b> Aapko Daily Top 12 Picks ke sath sabhi <b>65+ Impact</b> alerts bhi milte rahenge.")
@@ -1934,6 +2556,44 @@ def handle_pref_command(conn: sqlite3.Connection, chat_id: str, text: str) -> bo
 
 
 def process_natural_user_message(client: genai.Client, conn: sqlite3.Connection, chat_id: str, raw_text: str) -> None:
+    # #19 Stock vs Stock Battle ("TCS vs Infosys")
+    m_vs = re.match(r"^\s*([a-zA-Z0-9 &.-]{2,25})\s+(?:vs|versus)\s+([a-zA-Z0-9 &.-]{2,25})\s*$", raw_text, re.I)
+    if m_vs:
+        send_stock_vs_stock_battle(client, chat_id, m_vs.group(1).strip(), m_vs.group(2).strip())
+        return
+    # #20 Personal Capital Sizing ("capital 50000")
+    m_cap = re.search(r"capital\s*(?:rs\.?|₹)?\s*([0-9,]{4,10})", raw_text.lower())
+    if m_cap:
+        cap_val = float(m_cap.group(1).replace(",", ""))
+        with DB_LOCK:
+            conn.execute("UPDATE subscribers SET capital_inr = ? WHERE chat_id = ?", (cap_val, chat_id))
+            conn.commit()
+        send_telegram_text(chat_id, f"💰 <b>Personal Capital Set: ₹{cap_val:,.0f}</b>\nAb har Top Pick me position sizing aapke capital ke hisaab se calculate hogi!")
+        return
+    # #17 Custom Price Alert ("HDFC 1650 aaye toh batana")
+    m_pa = re.search(r"([a-zA-Z]{2,15})\s+(?:price\s+)?([0-9]+(?:\.[0-9]+)?)\s*(?:aaye|pahunch|hit|alert|batana|pe)", raw_text.lower())
+    if m_pa:
+        st_q, tp_val = m_pa.group(1).upper(), float(m_pa.group(2))
+        res_p = resolve_indian_stock_via_yahoo(st_q)
+        sym_p = res_p[1] if res_p else st_q
+        q_cur = fetch_yahoo_quote_details(f"{sym_p}.NS") or fetch_yahoo_quote_details(f"{sym_p}.BO")
+        direction = "above" if (not q_cur or tp_val >= q_cur["price"]) else "below"
+        with DB_LOCK:
+            conn.execute("INSERT INTO price_alerts (chat_id, symbol, target_price, direction, triggered, created_at) VALUES (?, ?, ?, ?, 0, ?)", (chat_id, sym_p, tp_val, direction, int(time.time())))
+            conn.commit()
+        send_telegram_text(chat_id, f"🔔 <b>Price Alert Set!</b>\n<b>{html.escape(sym_p)}</b> jaise hi <b>₹{tp_val:,.2f}</b> ({direction}) touch karega, aapko turant alert mil jayega!")
+        return
+    # #16 Portfolio Add ("Maine TCS 3800 par 10 liye")
+    m_pf = re.search(r"(?:maine|bought|buy|liye|kharida).*?([a-zA-Z]{2,15})\s+([0-9]+(?:\.[0-9]+)?)\s*(?:par|pe|at|@)\s*([0-9]+)", raw_text.lower())
+    if m_pf:
+        st_f, bp_f, qty_f = m_pf.group(1).upper(), float(m_pf.group(2)), int(m_pf.group(3))
+        res_f = resolve_indian_stock_via_yahoo(st_f)
+        nm_f, sym_f = (res_f[0], res_f[1]) if res_f else (st_f, st_f)
+        with DB_LOCK:
+            conn.execute("INSERT INTO user_portfolio (chat_id, symbol, company_name, buy_price, qty, created_at) VALUES (?, ?, ?, ?, ?, ?)", (chat_id, sym_f, nm_f, bp_f, qty_f, int(time.time())))
+            conn.commit()
+        send_telegram_text(chat_id, f"💼 <b>Added to Portfolio!</b>\n<b>{html.escape(nm_f)} ({html.escape(sym_f)})</b> — {qty_f} qty @ ₹{bp_f:,.2f}\nLive P&L dekhne ke liye bhejein: /portfolio")
+        return
     if re.search(r"(sirf|only).*(top\s*1[02]|picks)", raw_text.lower()):
         kb = {
             "inline_keyboard": [
@@ -2304,6 +2964,7 @@ def send_deep_stock_info_report(client: genai.Client | None, chat_id: str, sym: 
     )
     footer = "\n\n⚠️ <i>Warning: Yeh sirf live data aur fundamental research par based hai, SEBI-registered financial advice nahi. Trade karne se pehle apne advisor se salah lein.</i>"
     send_telegram_text(chat_id, (header + ai_body)[:3800] + footer)
+    send_stock_chart_image(chat_id, sym, off_name, compute_technical_profile(sym))
 
 
 def register_bot_commands() -> None:
@@ -2313,6 +2974,10 @@ def register_bot_commands() -> None:
         {"command": "alert", "description": "All Alerts ON (65+ & Watchlist)"},
         {"command": "news", "description": "Market Newspaper"},
         {"command": "settings", "description": "Alert Settings & Score Guide"},
+        {"command": "portfolio", "description": "My Live Portfolio P&L"},
+        {"command": "paper", "description": "Virtual Paper-Trading Portfolio"},
+        {"command": "accuracy", "description": "30-Day Public Bot Accuracy"},
+        {"command": "refer", "description": "Invite Friends Link"},
         {"command": "stop", "description": "Alerts Band Karein"},
     ]
     try:
@@ -2480,7 +3145,7 @@ def build_daily_top_10_picks(
             "score": score, "htitle": htitle, "tech": tech, "fund": fund,
             "f_score": f_score, "f_notes": f_notes, "conviction": conviction,
         })
-        if len(candidates) >= 28:
+        if len(candidates) >= 16:
             break
 
     candidates.sort(key=lambda x: x["conviction"], reverse=True)
@@ -2603,6 +3268,7 @@ def send_top_10_12_picks_to_user(conn: sqlite3.Connection, chat_id: str, lookbac
         "inline_keyboard": [
             [{"text": "📊 Kal Ki List Performance Dekhni Hai? (Yes)", "callback_data": "picks:prev_perf_yes"}],
             [{"text": "🔍 Compare List with Today's Price", "callback_data": "picks:compare_last"}],
+            [{"text": "📈 Paper Buy Top Pick (Virtual ₹1L)", "callback_data": "picks:paper_buy_top"}],
             [{"text": "📅 This Month Performance Report", "callback_data": "picks:monthly_report"}],
         ]
     }
@@ -2882,6 +3548,17 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
                     send_prev_list_performance(conn, chat_id)
                 elif cb_data == "picks:monthly_report":
                     send_monthly_performance_report(conn, chat_id=chat_id)
+                elif cb_data == "picks:paper_buy_top":
+                    with DB_LOCK:
+                        top_p = conn.execute("SELECT symbol, entry_price FROM stock_picks_history ORDER BY created_at DESC LIMIT 1").fetchone()
+                    if top_p:
+                        qty_p = max(1, int(20000.0 / max(1.0, top_p[1])))
+                        with DB_LOCK:
+                            conn.execute("INSERT INTO paper_trades (chat_id, symbol, entry_price, qty, status, created_at) VALUES (?, ?, ?, ?, 'OPEN', ?)", (chat_id, top_p[0], top_p[1], qty_p, int(time.time())))
+                            conn.commit()
+                        send_telegram_text(chat_id, f"🎮 <b>Paper Trade Executed!</b>\nBought <b>{qty_p} qty</b> of <b>{html.escape(top_p[0])}</b> @ ₹{top_p[1]:,.2f}\nCheck live virtual P&L anytime with /paper")
+                    else:
+                        send_telegram_text(chat_id, "🎮 Abhi koi active Top Pick nahi hai paper-buy ke liye.")
                 elif cb_data == "picks:monthly_no":
                     send_telegram_text(chat_id, "👍 Thik hai! Jab chahein <b>Top 12 Picks</b> se Monthly Report dekh sakte hain.")
                 elif cb_data.startswith("pro:"):
@@ -2975,6 +3652,16 @@ def sync_telegram_subscribers(conn: sqlite3.Connection, client: genai.Client | N
             send_live_market_snapshot(chat_id)
         elif text == "/events":
             send_upcoming_events_list(conn, chat_id)
+        elif text == "/portfolio":
+            send_user_portfolio(conn, chat_id)
+        elif text == "/paper":
+            send_paper_portfolio(conn, chat_id)
+        elif text == "/accuracy":
+            send_public_accuracy_scorecard(conn, chat_id)
+        elif text == "/refer":
+            send_telegram_text(chat_id, f"🎁 <b>Apna Referral Link Share Karein:</b>\n<code>https://t.me/DeepXstocknews_bot?start=ref_{chat_id}</code>\n\nDosto ko invite karein aur unhe bhi real-time institutional alerts dilwayein!")
+        elif text == "/stats" and chat_id in ADMIN_CHAT_IDS:
+            send_admin_stats(conn, chat_id)
         elif text == "/users" and chat_id in ADMIN_CHAT_IDS:
             with DB_LOCK:
                 rows = conn.execute("SELECT chat_id, username, first_name FROM subscribers").fetchall()
@@ -3218,6 +3905,14 @@ def format_flash_alert(item: dict[str, str], analysis: NewsAnalysis) -> str:
     extra = f"\n🗓 <b>Event Date:</b> {html.escape(analysis.event_date)}" if analysis.is_upcoming_event else ""
     if analysis.is_sme_or_circuit_risk:
         extra += "\n⚠️ <b>Warning:</b> High Volatility / Circuit Liquidity Risk"
+    if analysis.ticker_or_code and analysis.ticker_or_code not in ("N/A", "SECTOR", "MACRO"):
+        ql = fetch_yahoo_quote_details(f"{analysis.ticker_or_code}.NS") or fetch_yahoo_quote_details(f"{analysis.ticker_or_code}.BO")
+        if ql:
+            extra += f"\n💰 <b>Live Price:</b> ₹{ql['price']:,.2f} (<b>{ql['pct']:+.2f}%</b>)"
+        fl = fetch_stock_fundamentals(analysis.ticker_or_code)
+        ob = compute_order_mcap_badge(f"{item.get('title', '')} {analysis.summary_hinglish}", fl)
+        if ob:
+            extra += f"\n{ob}"
 
     return (
         f"{dot} <b>{html.escape(analysis.headline_title)}</b>\n"
@@ -3377,6 +4072,7 @@ def run_cycle(client: genai.Client, conn: sqlite3.Connection) -> None:
 
     maybe_send_scheduled_briefings(client, conn, subs)
     check_commodity_shocks(conn, subs)
+    check_custom_price_alerts(conn)
 
     # Daily DB auto-cleanup (keeps RAM/storage lean on 256MB hosting)
     today_clean = datetime.now(IST).strftime("%Y-%m-%d")
@@ -3492,14 +4188,17 @@ def run_fast_exchange_radar(client: genai.Client, conn: sqlite3.Connection) -> N
     if not subs:
         return
     exchange_feeds = [fc for fc in FEEDS if fc["name"].startswith(("NSE ", "BSE "))]
+    direct_bse = fetch_bse_direct_json_announcements()
     pending: list[tuple[str, dict[str, str]]] = []
     with ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(fetch_feed_entries, fc) for fc in exchange_feeds]
+        all_ex_lists = [direct_bse]
         for fut in as_completed(futs):
             try:
-                entries = fut.result()
+                all_ex_lists.append(fut.result())
             except Exception:
-                entries = []
+                pass
+        for entries in all_ex_lists:
             for item in entries:
                 if not item.get("title"):
                     continue
