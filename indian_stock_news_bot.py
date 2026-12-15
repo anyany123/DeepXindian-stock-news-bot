@@ -43,6 +43,9 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------------
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_API_KEYS = [
+    k.strip() for k in (os.getenv("GEMINI_API_KEYS", "") or f"{GEMINI_API_KEY},{os.getenv('GEMINI_API_KEY_2', '')}").split(",") if k.strip()
+]
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 ADMIN_CHAT_IDS = [
     cid.strip()
@@ -60,7 +63,7 @@ INSTANT_MAX_AGE_SECONDS = 300  # Strict 5-minute freshness gate for instant flas
 NEWSPAPER_MIN_ABS_SCORE = int(os.getenv("DIGEST_MIN_ABS_SCORE", "25"))
 COMMODITY_SHOCK_PCT = float(os.getenv("COMMODITY_SHOCK_PCT", "3.0"))
 FILTER_ROUTINE_NOISE = os.getenv("FILTER_ROUTINE_NOISE", "true").lower() == "true"
-BATCH_SIZE = int(os.getenv("BATCH_SIZE", "8"))
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "15"))
 COMPANY_COOLDOWN_HOURS = int(os.getenv("COMPANY_COOLDOWN_HOURS", "24"))
 DB_PATH = os.getenv("BOT_DB_PATH", "seen_news.db")
 
@@ -208,6 +211,10 @@ _FUND_CACHE: dict[str, tuple[float, dict]] = {}
 _NSE_SESSION = requests.Session()
 _NSE_COOKIE_TS = 0.0
 _NSE_LOCK = threading.Lock()
+_GEMINI_LOCK = threading.Lock()
+_DEDUP_LOCK = threading.Lock()
+_GEMINI_COOLDOWN_UNTIL = 0.0
+_GEMINI_KEY_IDX = 0
 
 
 # ---------------------------------------------------------------------------
@@ -437,10 +444,15 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         """
         CREATE TABLE IF NOT EXISTS sent_event_fingerprints (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            stock_key TEXT, category TEXT, headline_norm TEXT, created_at INTEGER
+            stock_key TEXT, company_stem TEXT DEFAULT '', topic TEXT DEFAULT '',
+            category TEXT, headline_norm TEXT, created_at INTEGER
         )
         """
     )
+    sef_cols = {r[1] for r in conn.execute("PRAGMA table_info(sent_event_fingerprints)").fetchall()}
+    for cname, cdef in (("company_stem", "TEXT DEFAULT ''"), ("topic", "TEXT DEFAULT ''")):
+        if cname not in sef_cols:
+            conn.execute(f"ALTER TABLE sent_event_fingerprints ADD COLUMN {cname} {cdef}")
 
     now = int(time.time())
     for admin_id in ADMIN_CHAT_IDS:
@@ -583,40 +595,104 @@ def mark_seen(conn: sqlite3.Connection, item_hash: str, source: str, title: str,
         conn.commit()
 
 
+def _company_stem(company_name: str) -> str:
+    c = re.sub(r"\([^)]*\)", " ", (company_name or "").lower())
+    c = re.sub(r"\b(company|co|limited|ltd|india|industries|corp|corporation|pvt|private|enterprises|projects|infra|solutions|technologies|systems|llp|inc|the)\b", " ", c)
+    return re.sub(r"[^a-z0-9]", "", c)[:18] or "unknown"
+
+
 def normalize_stock_key(company_name: str, ticker: str) -> str:
     t = re.sub(r"[^A-Z0-9]", "", (ticker or "").upper())
-    if t and t not in ("NA", "NONE", "N", "MACRO", "SECTOR"):
+    if t and not t.isdigit() and t not in ("NA", "NONE", "N", "MACRO", "SECTOR"):
         return t
-    c = re.sub(r"\b(limited|ltd|india|industries|corp|corporation|pvt|private|enterprises)\b", "", (company_name or "").lower())
-    return re.sub(r"[^a-z0-9]", "", c)[:24] or "unknown"
+    return _company_stem(company_name).upper()
 
 
-def is_duplicate_stock_event(conn: sqlite3.Connection, stock_key: str, category: str, headline: str) -> bool:
-    """Blocks duplicate cross-platform reports of the same news within 18h while allowing genuinely new events."""
-    norm_hl = re.sub(r"[^a-z0-9 ]", " ", (headline or "").lower())
-    norm_hl = " ".join(w for w in norm_hl.split() if len(w) > 2)
-    cutoff = int(time.time()) - (18 * 3600)
+def _extract_event_topic(text: str, category: str) -> str:
+    t = (text or "").lower()
+    if any(k in t for k in ("promoter", "stake", "shareholding", "open market", "acquires", "acquired", "disposal", "29(1)", "29(2)", "sast", "insider")):
+        return "stake_insider"
+    if any(k in t for k in ("order", "contract", "award", "loa", "epc", "project")):
+        return "order_win"
+    if any(k in t for k in ("q1", "q2", "q3", "q4", "quarterly", "net profit", "ebitda", "revenue", "results")):
+        return "results"
+    if any(k in t for k in ("usfda", "form 483", "eir", "import alert")):
+        return "usfda"
+    if any(k in t for k in ("buyback", "bonus", "split", "dividend")):
+        return "corp_action"
+    if any(k in t for k in ("fraud", "resignation", "auditor", "cfo", "nclt", "default", "sebi", "raid", "pledge")):
+        return "red_flag"
+    if any(k in t for k in ("rating", "crisil", "icra", "care", "upgrade", "downgrade")):
+        return "rating"
+    return (category or "other").lower()
+
+
+def is_duplicate_stock_event(
+    conn: sqlite3.Connection,
+    stock_key: str,
+    category: str,
+    headline: str,
+    company_name: str = "",
+    summary: str = "",
+) -> bool:
+    """Ironclad 24h cross-source deduplicator: blocks same news from 2nd/3rd source regardless of ticker/phrasing, allows genuinely new events on same stock."""
+    cstem = _company_stem(company_name)
+    full_txt = f"{headline or ''} {summary or ''}".lower()
+    topic = _extract_event_topic(full_txt, category)
+    norm_hl = " ".join(w for w in re.sub(r"[^a-z0-9 ]", " ", full_txt).split() if len(w) > 2)
+    tokens_new = set(norm_hl.split())
+    nums_new = set(re.findall(r"\d+(?:\.\d+)?", full_txt))
+    cutoff = int(time.time()) - (24 * 3600)
+
     with DB_LOCK:
         rows = conn.execute(
-            "SELECT category, headline_norm FROM sent_event_fingerprints WHERE stock_key = ? AND created_at >= ?",
-            (stock_key, cutoff),
+            """
+            SELECT COALESCE(topic, ''), category, headline_norm
+            FROM sent_event_fingerprints
+            WHERE created_at >= ? AND (stock_key = ? OR (company_stem != '' AND company_stem != 'unknown' AND company_stem = ?))
+            """,
+            (cutoff, stock_key, cstem),
         ).fetchall()
-    for prev_cat, prev_hl in rows:
-        sim = difflib.SequenceMatcher(None, norm_hl, prev_hl or "").ratio()
-        if sim >= 0.56:
+
+    for prev_topic, prev_cat, prev_hl in rows:
+        prev_hl_s = prev_hl or ""
+        # 1. Exact same event topic on the same company within 24h (e.g. Promoter 20% stake hike on BSE -> Moneycontrol -> ET)
+        if prev_topic and prev_topic == topic:
             return True
-        if prev_cat == category and sim >= 0.36:
+        if prev_cat == category and category in ("Promoter / FII-DII", "Results / Turnaround", "Rating / USFDA / Index", "Governance Red Flag"):
+            return True
+        # 2. Text similarity / Jaccard overlap
+        sim = difflib.SequenceMatcher(None, norm_hl[:180], prev_hl_s[:180]).ratio()
+        if sim >= 0.48:
+            return True
+        toks_prev = set(prev_hl_s.split())
+        if tokens_new and toks_prev:
+            jacc = len(tokens_new & toks_prev) / max(1, len(tokens_new | toks_prev))
+            if jacc >= 0.34:
+                return True
+        # 3. Overlapping specific numbers (e.g. 20%, 500 Cr) on same company
+        nums_prev = set(re.findall(r"\d+(?:\.\d+)?", prev_hl_s))
+        if nums_new and nums_prev and (nums_new & nums_prev) and prev_cat == category:
             return True
     return False
 
 
-def record_sent_stock_event(conn: sqlite3.Connection, stock_key: str, category: str, headline: str) -> None:
-    norm_hl = re.sub(r"[^a-z0-9 ]", " ", (headline or "").lower())
-    norm_hl = " ".join(w for w in norm_hl.split() if len(w) > 2)[:240]
+def record_sent_stock_event(
+    conn: sqlite3.Connection,
+    stock_key: str,
+    category: str,
+    headline: str,
+    company_name: str = "",
+    summary: str = "",
+) -> None:
+    cstem = _company_stem(company_name)
+    full_txt = f"{headline or ''} {summary or ''}".lower()
+    topic = _extract_event_topic(full_txt, category)
+    norm_hl = " ".join(w for w in re.sub(r"[^a-z0-9 ]", " ", full_txt).split() if len(w) > 2)[:260]
     with DB_LOCK:
         conn.execute(
-            "INSERT INTO sent_event_fingerprints (stock_key, category, headline_norm, created_at) VALUES (?, ?, ?, ?)",
-            (stock_key, category, norm_hl, int(time.time())),
+            "INSERT INTO sent_event_fingerprints (stock_key, company_stem, topic, category, headline_norm, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (stock_key, cstem, topic, category, norm_hl, int(time.time())),
         )
         conn.commit()
 
@@ -1158,7 +1234,72 @@ def should_analyze(item: dict) -> bool:
 # Gemini AI Batch Scoring & Flash Alert Formatting
 # ---------------------------------------------------------------------------
 
+def score_item_offline_fallback(idx: int, item: dict) -> NewsAnalysis:
+    """Zero-API-quota rule-based scorer used automatically when Gemini hits 429 rate limit."""
+    title = (item.get("title") or "").strip()
+    summary = (item.get("summary") or "").strip()
+    blob = f"{title} {summary}".lower()
+
+    # Extract company name & ticker best-effort
+    comp = title.split(":")[0].split("-")[0].strip()[:45] or "Market Update"
+    m_sym = re.search(r"\(([A-Z0-9]{2,15})\)", title)
+    sym = m_sym.group(1) if m_sym else re.sub(r"[^A-Z0-9]", "", comp.upper())[:10] or "NEWS"
+
+    is_red = any(k in blob for k in ("fraud", "nclt", "default", "resignation", "auditor", "cfo", "sebi ban", "raid", "insolvency", "cirp", "pledge"))
+    is_sale = any(k in blob for k in ("disposal", "sale of shares", "divest", "ofs", "offer for sale", "sold shares"))
+    if is_red:
+        score, sent, cat = -80, "Negative", "Governance Red Flag"
+    elif is_sale:
+        score, sent, cat = -55, "Negative", "Promoter / FII-DII"
+    elif any(k in blob for k in ("order", "contract", "award", "loa", "epc")):
+        score, sent, cat = 68, "Positive", "Order / Contract"
+    elif any(k in blob for k in ("usfda", "approval", "eir", "upgrade")):
+        score, sent, cat = 66, "Positive", "Rating / USFDA / Index"
+    elif any(k in blob for k in ("profit", "ebitda", "turnaround", "jumps", "surges", "quarterly results")):
+        score, sent, cat = 65, "Positive", "Results / Turnaround"
+    elif any(k in blob for k in ("promoter", "acquires", "acquisition", "open market", "bulk deal", "block deal")):
+        score, sent, cat = 60, "Positive", "Promoter / FII-DII"
+    elif any(k in blob for k in ("buyback", "bonus", "split", "dividend")):
+        score, sent, cat = 55, "Positive", "Corporate Action / Other"
+    elif "mou" in blob:
+        score, sent, cat = 25, "Positive", "Corporate Action / Other"
+    else:
+        score, sent, cat = 35, "Positive", "Corporate Action / Other"
+
+    return NewsAnalysis(
+        item_index=idx,
+        headline_title=title[:120],
+        company_name=comp,
+        ticker_or_code=sym,
+        market_cap="Mid Cap",
+        category=cat,
+        impact_score=score,
+        sentiment=sent,
+        is_red_flag=is_red,
+        is_upcoming_event=("board meeting" in blob),
+        is_sector_wide=(item.get("kind") == "policy"),
+        impacted_companies="",
+        affected_sectors="",
+        is_sme_or_circuit_risk=("sme" in blob),
+        event_date="",
+        event_type=cat,
+        summary_hinglish=f"{title[:140]} (Auto-scored during AI quota cooldown).",
+    )
+
+
+def _get_active_gemini_client(default_client: genai.Client) -> genai.Client:
+    global _GEMINI_KEY_IDX
+    if len(GEMINI_API_KEYS) > 1:
+        return genai.Client(api_key=GEMINI_API_KEYS[_GEMINI_KEY_IDX % len(GEMINI_API_KEYS)])
+    return default_client
+
+
 def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]:
+    global _GEMINI_COOLDOWN_UNTIL, _GEMINI_KEY_IDX
+    now = time.time()
+    if now < _GEMINI_COOLDOWN_UNTIL:
+        return [score_item_offline_fallback(i, it) for i, it in enumerate(batch)]
+
     lines = []
     for idx, it in enumerate(batch):
         extra_pdf = ""
@@ -1180,9 +1321,10 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
         "Write crisp 1-2 line Hinglish summary_hinglish with exact ₹ figures/numbers if present.\n\n"
         + "\n\n".join(lines)
     )
+    active_client = _get_active_gemini_client(client)
     for model_name in (GEMINI_MODEL, FALLBACK_MODEL):
         try:
-            resp = client.models.generate_content(
+            resp = active_client.models.generate_content(
                 model=model_name,
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -1194,8 +1336,19 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
             parsed = BatchAnalysisResponse.model_validate_json(resp.text)
             return parsed.results
         except Exception as exc:
-            logger.warning("Gemini batch failed on %s: %s", model_name, exc)
-    return []
+            err_s = str(exc)
+            logger.warning("Gemini batch failed on %s: %s", model_name, err_s[:180])
+            if "429" in err_s or "RESOURCE_EXHAUSTED" in err_s:
+                if len(GEMINI_API_KEYS) > 1:
+                    _GEMINI_KEY_IDX += 1
+                    active_client = _get_active_gemini_client(client)
+                    continue
+                wait_sec = 900 if ("PerDay" in err_s or "per day" in err_s.lower()) else 120
+                with _GEMINI_LOCK:
+                    _GEMINI_COOLDOWN_UNTIL = time.time() + wait_sec
+                logger.warning("Gemini 429 cooldown active for %ds — using offline rule-based scorer.", wait_sec)
+                break
+    return [score_item_offline_fallback(i, it) for i, it in enumerate(batch)]
 
 
 def format_flash_alert(item: dict, a: NewsAnalysis) -> str:
@@ -2562,13 +2715,18 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         set_state(conn, "last_nightly_digest_date", today_str)
 
 
-def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items: list[dict], subs: list[dict], dry_run: bool = False) -> int:
+def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items: list[dict], subs: list[dict], dry_run: bool = False, only_fresh_seconds: int = 0, max_batches: int = 3) -> int:
     candidates: list[dict] = []
+    now_ts = int(time.time())
     for it in raw_items:
         ihash = make_item_hash(it["source"], it["title"], it["link"])
         if is_seen(conn, ihash):
             continue
         it["item_hash"] = ihash
+        pub_ep = int(it.get("published_epoch") or 0)
+        if only_fresh_seconds > 0 and (pub_ep <= 0 or (now_ts - pub_ep) > only_fresh_seconds):
+            mark_seen(conn, ihash, it["source"], it["title"], 0)
+            continue
         if not should_analyze(it):
             mark_seen(conn, ihash, it["source"], it["title"], 0)
             continue
@@ -2579,6 +2737,12 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
 
     alerts_sent = 0
     now_ts = int(time.time())
+    # Cap batches per cycle to protect free-tier daily quota; mark excess older items seen
+    cap_items = max_batches * BATCH_SIZE
+    for extra in candidates[cap_items:]:
+        mark_seen(conn, extra["item_hash"], extra["source"], extra["title"], 0)
+    candidates = candidates[:cap_items]
+
     for i in range(0, len(candidates), BATCH_SIZE):
         batch = candidates[i : i + BATCH_SIZE]
         analyses = analyze_batch(client, batch)
@@ -2588,35 +2752,38 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
             item = batch[a.item_index]
             mark_seen(conn, item["item_hash"], item["source"], item["title"], a.impact_score)
 
-            if abs(a.impact_score) >= NEWSPAPER_MIN_ABS_SCORE:
-                with DB_LOCK:
-                    conn.execute(
-                        "INSERT INTO digest_queue (company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (a.company_name, a.ticker_or_code, a.market_cap, a.category, a.impact_score, a.event_type, a.summary_hinglish, item["link"], a.headline_title, format_published_ist(item), now_ts),
-                    )
-                    if a.is_upcoming_event and a.event_date:
-                        ekey = f"{normalize_stock_key(a.company_name, a.ticker_or_code)}|{a.event_type}|{a.event_date}"
-                        conn.execute(
-                            "INSERT OR REPLACE INTO upcoming_events (event_key, company_name, event_type, event_date, score, summary_hinglish, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            (ekey, a.company_name, a.event_type, a.event_date, a.impact_score, a.summary_hinglish, now_ts),
-                        )
-                    conn.commit()
-
-            # Strict 5-Minute Freshness Gate for Instant Flash Alerts
-            pub_ep = int(item.get("published_epoch") or 0)
-            if pub_ep <= 0 or (now_ts - pub_ep) > INSTANT_MAX_AGE_SECONDS:
-                continue
-
             skey = normalize_stock_key(a.company_name, a.ticker_or_code)
-            if is_duplicate_stock_event(conn, skey, a.category, item["title"]):
-                continue
+            with _DEDUP_LOCK:
+                is_dup = is_duplicate_stock_event(conn, skey, a.category, item["title"], company_name=a.company_name, summary=item.get("summary", ""))
+                if is_dup:
+                    continue
 
-            eligible = [s for s in subs if should_send_instant_to_user(s, a, item)]
-            if eligible and not dry_run:
-                alert_text = format_flash_alert(item, a)
-                if broadcast_to_subscribers(conn, eligible, alert_text) > 0:
-                    record_sent_stock_event(conn, skey, a.category, item["title"])
-                    alerts_sent += 1
+                if abs(a.impact_score) >= NEWSPAPER_MIN_ABS_SCORE:
+                    with DB_LOCK:
+                        conn.execute(
+                            "INSERT INTO digest_queue (company_name, ticker, market_cap, category, score, event_type, summary_hinglish, link, headline_title, published_ist, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (a.company_name, a.ticker_or_code, a.market_cap, a.category, a.impact_score, a.event_type, a.summary_hinglish, item["link"], a.headline_title, format_published_ist(item), now_ts),
+                        )
+                        if a.is_upcoming_event and a.event_date:
+                            ekey = f"{skey}|{a.event_type}|{a.event_date}"
+                            conn.execute(
+                                "INSERT OR REPLACE INTO upcoming_events (event_key, company_name, event_type, event_date, score, summary_hinglish, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (ekey, a.company_name, a.event_type, a.event_date, a.impact_score, a.summary_hinglish, now_ts),
+                            )
+                        conn.commit()
+
+                # Strict 5-Minute Freshness Gate for Instant Flash Alerts
+                pub_ep = int(item.get("published_epoch") or 0)
+                if pub_ep <= 0 or (now_ts - pub_ep) > INSTANT_MAX_AGE_SECONDS:
+                    continue
+
+                eligible = [s for s in subs if should_send_instant_to_user(s, a, item)]
+                if eligible and not dry_run:
+                    # Claim lock BEFORE broadcast so no parallel thread can send same event
+                    record_sent_stock_event(conn, skey, a.category, item["title"], company_name=a.company_name, summary=item.get("summary", ""))
+                    alert_text = format_flash_alert(item, a)
+                    if broadcast_to_subscribers(conn, eligible, alert_text) > 0:
+                        alerts_sent += 1
     return alerts_sent
 
 
@@ -2638,7 +2805,7 @@ def run_fast_exchange_radar(client: genai.Client, conn: sqlite3.Connection, dry_
                     except Exception:
                         pass
             if raw_items and subs:
-                sent = process_news_items(client, conn, raw_items, subs, dry_run=dry_run)
+                sent = process_news_items(client, conn, raw_items, subs, dry_run=dry_run, only_fresh_seconds=INSTANT_MAX_AGE_SECONDS + 120, max_batches=2)
                 if sent:
                     logger.info("[5s Radar] Flash alerts sent: %d", sent)
             check_custom_price_alerts(conn)
@@ -2655,7 +2822,7 @@ def run_media_cycle(client: genai.Client, conn: sqlite3.Connection, dry_run: boo
     with ThreadPoolExecutor(max_workers=6) as ex:
         for res in ex.map(lambda f: fetch_feed_entries(f, 15), media_feeds):
             raw_items.extend(res)
-    sent = process_news_items(client, conn, raw_items, subs, dry_run=dry_run)
+    sent = process_news_items(client, conn, raw_items, subs, dry_run=dry_run, max_batches=2)
     logger.info("[Media Cycle] Active subs: %d | Flash alerts sent: %d", len(subs), sent)
 
 
