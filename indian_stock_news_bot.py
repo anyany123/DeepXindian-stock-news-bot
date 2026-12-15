@@ -58,7 +58,7 @@ FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gemini-3.8-flash")
 
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "35"))
 FAST_EXCHANGE_POLL_SECONDS = int(os.getenv("FAST_EXCHANGE_POLL_SECONDS", "5"))
-DEFAULT_FLASH_SCORE = int(os.getenv("FLASH_ALERT_ABS_SCORE", "65"))
+DEFAULT_FLASH_SCORE = int(os.getenv("FLASH_ALERT_ABS_SCORE", "75"))
 INSTANT_MAX_AGE_SECONDS = 300  # Strict 5-minute freshness gate for instant flash alerts
 NEWSPAPER_MIN_ABS_SCORE = int(os.getenv("DIGEST_MIN_ABS_SCORE", "25"))
 COMMODITY_SHOCK_PCT = float(os.getenv("COMMODITY_SHOCK_PCT", "3.0"))
@@ -345,7 +345,7 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         """
         CREATE TABLE IF NOT EXISTS subscribers (
             chat_id TEXT PRIMARY KEY, username TEXT, first_name TEXT, subscribed_at INTEGER,
-            instant_mode TEXT DEFAULT 'smart', min_instant_score INTEGER DEFAULT 65,
+            instant_mode TEXT DEFAULT 'smart', min_instant_score INTEGER DEFAULT 75,
             instant_cap TEXT DEFAULT 'all', watchlist TEXT DEFAULT '',
             watchlist_only INTEGER DEFAULT 0, digest_enabled INTEGER DEFAULT 1
         )
@@ -354,7 +354,7 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     existing_sub = {r[1] for r in conn.execute("PRAGMA table_info(subscribers)").fetchall()}
     for cname, cdef in (
         ("instant_mode", "TEXT DEFAULT 'smart'"),
-        ("min_instant_score", "INTEGER DEFAULT 65"),
+        ("min_instant_score", "INTEGER DEFAULT 75"),
         ("instant_cap", "TEXT DEFAULT 'all'"),
         ("watchlist", "TEXT DEFAULT ''"),
         ("watchlist_only", "INTEGER DEFAULT 0"),
@@ -363,6 +363,8 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     ):
         if cname not in existing_sub:
             conn.execute(f"ALTER TABLE subscribers ADD COLUMN {cname} {cdef}")
+
+    conn.execute("UPDATE subscribers SET min_instant_score = 75 WHERE instant_mode = 'smart' AND min_instant_score IN (65, 73)")
 
     conn.execute("CREATE TABLE IF NOT EXISTS blocked_users (chat_id TEXT PRIMARY KEY, blocked_at INTEGER)")
     conn.execute(
@@ -1252,9 +1254,11 @@ def score_item_offline_fallback(idx: int, item: dict) -> NewsAnalysis:
     elif is_sale:
         score, sent, cat = -55, "Negative", "Promoter / FII-DII"
     elif any(k in blob for k in ("order", "contract", "award", "loa", "epc")):
-        score, sent, cat = 68, "Positive", "Order / Contract"
-    elif any(k in blob for k in ("usfda", "approval", "eir", "upgrade")):
-        score, sent, cat = 66, "Positive", "Rating / USFDA / Index"
+        m_cr = re.search(r"(?:rs\.?|₹|inr)\s*([\d,]+(?:\.\d+)?)\s*(?:crore|cr)\b", blob, re.I)
+        ord_val = float(m_cr.group(1).replace(",", "")) if m_cr else 0.0
+        score, sent, cat = (76 if ord_val >= 500 else 68), "Positive", "Order / Contract"
+    elif any(k in blob for k in ("usfda", "approval", "eir")):
+        score, sent, cat = 76, "Positive", "Rating / USFDA / Index"
     elif any(k in blob for k in ("profit", "ebitda", "turnaround", "jumps", "surges", "quarterly results")):
         score, sent, cat = 65, "Positive", "Results / Turnaround"
     elif any(k in blob for k in ("promoter", "acquires", "acquisition", "open market", "bulk deal", "block deal")):
@@ -1423,10 +1427,11 @@ def matches_watchlist(wl: str, company_name: str, ticker: str, title: str) -> bo
 def should_send_instant_to_user(pref: dict, a: NewsAnalysis, item: dict) -> bool:
     if pref.get("only_top_picks"):
         return False
+    abs_s = abs(a.impact_score)
     in_wl = matches_watchlist(pref["watchlist"], a.company_name, a.ticker_or_code, item["title"])
     if pref["watchlist_only"]:
-        return in_wl
-    if in_wl:
+        return in_wl and abs_s >= 50
+    if in_wl and abs_s >= 50:
         return True
     cap = pref["instant_cap"]
     if cap != "all":
@@ -1437,16 +1442,10 @@ def should_send_instant_to_user(pref: dict, a: NewsAnalysis, item: dict) -> bool
             return False
         if cap == "small" and "small" not in mcap_l and "micro" not in mcap_l:
             return False
-    abs_s = abs(a.impact_score)
     if pref["instant_mode"] == "all":
         return abs_s >= NEWSPAPER_MIN_ABS_SCORE
-    min_s = pref["min_instant_score"]
-    return (
-        abs_s >= min_s
-        or (a.is_red_flag and abs_s >= min(50, min_s))
-        or (a.is_sector_wide and abs_s >= min(55, min_s))
-        or (a.category == "Promoter / FII-DII" and abs_s >= min(55, min_s))
-    )
+    min_s = int(pref.get("min_instant_score") or DEFAULT_FLASH_SCORE)
+    return abs_s >= min_s
 
 
 # ---------------------------------------------------------------------------
@@ -2150,7 +2149,7 @@ def send_filtered_newspaper(conn: sqlite3.Connection, chat_id: str, mode: str) -
 def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     pref = get_subscriber_pref(conn, chat_id)
     wl_count = len(parse_watchlist_entries(pref["watchlist"]))
-    mode_txt = "Only Top Picks Mode" if pref.get("only_top_picks") else (f"65+ Smart & Watchlist" if pref["instant_mode"] == "smart" else "All News (25+)")
+    mode_txt = "Only Top Picks Mode" if pref.get("only_top_picks") else (f"75+ Smart & Watchlist" if pref["instant_mode"] == "smart" else "All News (25+)")
     msg = (
         f"📊 <b>DeepX Stock News v2.0</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
@@ -2163,7 +2162,7 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     )
     kb = {
         "inline_keyboard": [
-            [{"text": "🔔 All Alerts ON (65+ Impact & Watchlist)", "callback_data": "pref:mode_default65"}],
+            [{"text": "🔔 All Alerts ON (75+ Impact & Watchlist)", "callback_data": "pref:mode_default65"}],
             [
                 {"text": "🎯 Today's Top Picks", "callback_data": "menu:top_picks"},
                 {"text": "📊 Performance Hub", "callback_data": "menu:perf_hub"},
@@ -2220,7 +2219,7 @@ def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
     kb = {
         "inline_keyboard": [
             [
-                {"text": "🛡️ Default Smart (65+)", "callback_data": "pref:mode_default65"},
+                {"text": "🛡️ Default Smart (75+)", "callback_data": "pref:mode_default65"},
                 {"text": "⚡ All News (25+)", "callback_data": "pref:mode_all"},
             ],
             [
@@ -2312,29 +2311,47 @@ def run_scanner_action(conn: sqlite3.Connection, chat_id: str, action: str) -> N
 # Universal Stock / Company Research, Battle & Custom Price Alerts
 # ---------------------------------------------------------------------------
 
-def send_deep_stock_report(client: genai.Client | None, chat_id: str, query_text: str) -> None:
-    resolved = resolve_indian_stock_via_yahoo(query_text)
+def _extract_stock_candidate(text: str) -> str:
+    noise = (
+        r"\b(abhi|buy|sell|hold|karu|karun|kare|kya|ya|wait|long|term|short|swing|"
+        r"target|sl|stop|loss|price|cmp|news|kaisa|kaisi|hai|he|ho|bro|batao|bata|"
+        r"should|i|for|me|in|the|is|this|good|to|share|stock|stocks|ke|ka|ki|pe|par|"
+        r"lene|lena|bech|bechna|chahiye|analysis|review|view|outlook|today|tomorrow|kal|aaj)\b"
+    )
+    cleaned = re.sub(noise, " ", (text or ""), flags=re.I)
+    cleaned = re.sub(r"[?!.,:/]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def send_deep_stock_report(client: genai.Client | None, chat_id: str, query_text: str, raw_question: str = "") -> None:
+    candidate = _extract_stock_candidate(query_text) or query_text
+    resolved = resolve_indian_stock_via_yahoo(candidate)
     if not resolved:
-        # Unlisted / AMC / Pre-IPO / General Indian company briefing
+        # General Indian market Q&A OR Unlisted/AMC/Pre-IPO company briefing
         ai_txt = ""
-        if client:
+        if client and time.time() >= _GEMINI_COOLDOWN_UNTIL:
             prompt = (
-                f"User asked about Indian company/stock: {query_text}\n"
-                "You are an 8-year experienced Indian market analyst. Give a crisp Hinglish briefing covering:\n"
-                "1. Listing status (Listed / Unlisted / AMC / Subsidiary)\n2. Business & key peers\n3. Investor takeaway.\nKeep it under 180 words."
+                f"User asked: {raw_question or query_text}\n"
+                "You are an 8-year experienced Indian stock market analyst.\n"
+                "Answer clearly in crisp Hinglish (under 200 words):\n"
+                "- If it's an unlisted/AMC/pre-IPO company, cover listing status, business, listed peers & takeaway.\n"
+                "- If it's a general stock market/trading/strategy/macro question, give practical, actionable Indian market guidance.\n"
+                "Never say 'ticker nahi mila' or 'I don't know'."
             )
             for m in (GEMINI_MODEL, FALLBACK_MODEL):
                 try:
                     resp = client.models.generate_content(model=m, contents=prompt)
                     if resp.text:
-                        ai_txt = html.escape(resp.text.strip())
-                        ai_txt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", ai_txt)
+                        ai_txt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(resp.text.strip()))
                         break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                        break
         send_telegram_text(
             chat_id,
-            f"🧠 <b>DEEPX RESEARCH: {html.escape(query_text[:50])}</b>\n━━━━━━━━━━━━━━━━━━\n\n{ai_txt or 'Is company ke liye live NSE/BSE ticker nahi mila.'}\n\n⚠️ <i>SEBI Warning: Research only, financial advice nahi.</i>",
+            f"🧠 <b>DEEPX ANALYST: {html.escape((raw_question or query_text)[:55])}</b>\n━━━━━━━━━━━━━━━━━━\n\n"
+            f"{ai_txt or 'Abhi AI quota cooldown par hai — thodi der me dobara puchhein ya seedha stock ticker likhein (e.g. TCS).'}"
+            f"\n\n⚠️ <i>SEBI Warning: Yeh research/education purpose ke liye hai, SEBI-registered advice nahi.</i>",
         )
         return
 
@@ -2342,25 +2359,40 @@ def send_deep_stock_report(client: genai.Client | None, chat_id: str, query_text
     q = fetch_yahoo_quote_details(f"{sym}.NS") or fetch_yahoo_quote_details(f"{sym}.BO")
     tech = compute_technical_profile(sym)
     fund = fetch_stock_fundamentals(sym)
-    fs, fnotes = score_fundamental_quality(fund)
+    fs, _ = score_fundamental_quality(fund)
     cmp_p = (q or {}).get("price") or (tech or {}).get("cmp") or 0.0
     tgt, sl = compute_target_sl(cmp_p, tech, "Short-Term") if cmp_p > 0 else (0.0, 0.0)
 
     ai_verdict = ""
-    if client and cmp_p > 0:
+    if client and cmp_p > 0 and time.time() >= _GEMINI_COOLDOWN_UNTIL:
         prompt = (
+            f"User Question: {raw_question or query_text}\n"
             f"Stock: {off_name} ({sym}) | CMP: ₹{cmp_p:.2f} | RSI14: {(tech or {}).get('rsi14')} | "
-            f"52W Drawdown: {(tech or {}).get('drawdown_52w')}% | PE: {fund.get('pe')} | ROE: {fund.get('roe')} | Promoter: {fund.get('promoter_pct')}\n"
-            "As an 8-year Indian market veteran, write 3 crisp Hinglish bullet points: (1) Setup/Valuation view, (2) Key risk, (3) Actionable Buy/Wait/Avoid view."
+            f"52W Drawdown: {(tech or {}).get('drawdown_52w')}% | Support: ₹{(tech or {}).get('support')} | Resistance: ₹{(tech or {}).get('resistance')} | "
+            f"PE: {fund.get('pe')} | ROE: {fund.get('roe')} | Promoter: {fund.get('promoter_pct')}\n"
+            "As an 8-year Indian market veteran, answer the user's exact question in 3 crisp Hinglish bullets:\n"
+            "1. Clear Verdict (BUY / WAIT FOR DIP / AVOID) with exact entry zone\n"
+            "2. Fundamental + Technical reason\n"
+            "3. Key risk & Stop-Loss discipline."
         )
         for m in (GEMINI_MODEL, FALLBACK_MODEL):
             try:
                 resp = client.models.generate_content(model=m, contents=prompt)
                 if resp.text:
-                    ai_verdict = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(resp.text.strip()))[:900]
+                    ai_verdict = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(resp.text.strip()))[:1100]
                     break
-            except Exception:
-                pass
+            except Exception as exc:
+                if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                    break
+
+    if not ai_verdict and tech:
+        rsi = tech.get("rsi14", 50)
+        verdict = "WAIT FOR DIP (Overbought)" if rsi >= 70 else ("ACCUMULATE / BUY NEAR SUPPORT" if rsi <= 48 else "BUY ON DIPS / HOLD")
+        ai_verdict = (
+            f"• <b>Verdict:</b> {verdict} (Support ₹{tech['support']:,.1f}, Resistance ₹{tech['resistance']:,.1f})\n"
+            f"• <b>Setup:</b> RSI {rsi} | 52W High se {tech['drawdown_52w']:.1f}% | Fundamental Quality {fs}/100\n"
+            f"• <b>Risk Rule:</b> Strict Stop-Loss ₹{sl:,.1f} ke niche close par exit karein."
+        )
 
     dot = "🟢" if (q or {}).get("pct", 0) >= 0 else "🔴"
     msg = (
@@ -2370,7 +2402,7 @@ def send_deep_stock_report(client: genai.Client | None, chat_id: str, query_text
         f"🎯 <b>Swing Target:</b> ₹{tgt:,.2f} | 🛑 <b>SL:</b> ₹{sl:,.2f}\n"
         f"📊 <b>Fundamentals ({fs}/100):</b> PE {fund.get('pe') or '-'} • ROE {fund.get('roe') or '-'} • Prom {fund.get('promoter_pct') or '-'}\n"
         f"📈 <b>Technicals:</b> RSI {(tech or {}).get('rsi14', '-')} • Sup ₹{(tech or {}).get('support', '-')} • Res ₹{(tech or {}).get('resistance', '-')}\n\n"
-        f"🧠 <b>8-Year Analyst View:</b>\n{ai_verdict or 'Technical & fundamental data upar diya gaya hai.'}\n\n"
+        f"🧠 <b>8-Year Analyst Verdict:</b>\n{ai_verdict or 'Technical & fundamental data upar diya gaya hai.'}\n\n"
         f"⚠️ <i>SEBI Warning: Yeh AI research hai, SEBI-registered advice nahi.</i>"
     )
     send_telegram_text(chat_id, msg)
@@ -2420,13 +2452,43 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
     txt = (text or "").strip()
     low = txt.lower()
 
-    # 1. Stock vs Stock
+    # 1. Custom Natural-Language Alert Threshold ("muje sirf 85+ impact vala news bhejna", "score 80+ set karo")
+    m_sc = re.search(r"(?:sirf|only|score|impact|threshold|above|over)?\s*(\d{2,3})\s*\+?(?:\s*(?:impact|score|news|alert|alerts|vala|wala|se upar))?", low)
+    if m_sc and any(k in low for k in ("impact", "score", "news", "alert", "bhejna", "bhejo", "send", "set")):
+        val = max(25, min(95, int(m_sc.group(1))))
+        mode = "all" if val <= 35 else "smart"
+        update_subscriber_prefs(conn, chat_id, instant_mode=mode, min_instant_score=val, only_top_picks=0)
+        send_telegram_text(
+            chat_id,
+            f"✅ <b>Custom Alert Filter Set: {val}+ Impact!</b>\nAb aapko market ke sirf <b>{val}+</b> (aur Watchlist ke 50+) instant alerts milenge.",
+        )
+        return
+
+    # 2. Natural-Language Cap / Watchlist-Only Filter
+    if any(k in low for k in ("sirf large cap", "only large cap")):
+        update_subscriber_prefs(conn, chat_id, instant_cap="large", only_top_picks=0)
+        send_telegram_text(chat_id, "✅ Filter set: <b>Sirf Large Cap</b> stocks ke instant alerts milenge.")
+        return
+    if any(k in low for k in ("sirf mid cap", "only mid cap")):
+        update_subscriber_prefs(conn, chat_id, instant_cap="mid", only_top_picks=0)
+        send_telegram_text(chat_id, "✅ Filter set: <b>Sirf Mid Cap</b> stocks ke instant alerts milenge.")
+        return
+    if any(k in low for k in ("sirf small cap", "only small cap")):
+        update_subscriber_prefs(conn, chat_id, instant_cap="small", only_top_picks=0)
+        send_telegram_text(chat_id, "✅ Filter set: <b>Sirf Small Cap</b> stocks ke instant alerts milenge.")
+        return
+    if any(k in low for k in ("sirf watchlist", "only watchlist")):
+        update_subscriber_prefs(conn, chat_id, watchlist_only=1, only_top_picks=0)
+        send_telegram_text(chat_id, "✅ <b>Watchlist-Only Mode ON!</b> Ab sirf aapki Watchlist stocks ke 50+ alerts milenge.")
+        return
+
+    # 3. Stock vs Stock
     m_vs = re.match(r"^([a-zA-Z0-9 &.-]{2,25})\s+vs\.?\s+([a-zA-Z0-9 &.-]{2,25})$", txt, re.I)
     if m_vs:
         send_stock_vs_stock(chat_id, m_vs.group(1), m_vs.group(2))
         return
 
-    # 2. Custom Price Alert ("Alert TCS 4200")
+    # 4. Custom Price Alert ("Alert TCS 4200")
     m_al = re.match(r"^alert\s+([a-zA-Z0-9&.-]+)\s+(\d+(?:\.\d+)?)$", txt, re.I)
     if m_al:
         res = resolve_indian_stock_via_yahoo(m_al.group(1))
@@ -2440,13 +2502,13 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
         send_telegram_text(chat_id, f"🔔 Alert set! <b>{sym}</b> jab <b>₹{tgt:,.2f}</b> ({direction}) touch karega tab turant notification aayega.")
         return
 
-    # 3. Only Daily Top Picks Mode
+    # 5. Only Daily Top Picks Mode
     if "sirf" in low and ("top" in low or "pick" in low or "daily list" in low):
         update_subscriber_prefs(conn, chat_id, only_top_picks=1)
         send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 8:50 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
         return
 
-    # 4. Watchlist Add / Remove
+    # 6. Watchlist Add / Remove
     if any(k in low for k in ("watchlist me add", "add karo", "add to watchlist", "watchlist add")):
         cleaned = re.sub(r"\b(ko|watchlist|me|mein|add|karo|kar|do|to|my|please)\b", "", txt, flags=re.I).strip()
         res = resolve_indian_stock_via_yahoo(cleaned)
@@ -2469,12 +2531,10 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
         send_telegram_text(chat_id, f"🗑️ Watchlist update ho gayi!\n\n{format_watchlist_display(','.join(f'{n}|{s}' for n, s in entries))}")
         return
 
-    # 5. Market Outlook / Nifty / Sensex question
+    # 7. Market Outlook / Nifty / Sensex / Top Picks / Performance shortcuts
     if any(k in low for k in ("nifty", "sensex", "kal market", "market kaisa")):
         run_scanner_action(conn, chat_id, "market")
         return
-
-    # 6. Top Picks / Performance shortcuts
     if any(k in low for k in ("top picks", "top 10", "top 12", "aaj ke picks")):
         send_daily_top_picks(conn, chat_id)
         return
@@ -2482,8 +2542,8 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
         send_performance_hub(chat_id)
         return
 
-    # 7. Default: Treat as Stock / Company Deep Research!
-    send_deep_stock_report(client, chat_id, txt)
+    # 8. Universal Stock Buy/Wait Analysis OR General Market Q&A
+    send_deep_stock_report(client, chat_id, txt, raw_question=txt)
 
 
 def register_bot_commands() -> None:
@@ -2556,7 +2616,7 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
                     "• <b>+50 to +74:</b> Within 1 Month Bullish\n"
                     "• <b>+25 to +49:</b> 1–2 Months Medium Bullish (MoUs capped at +25)\n"
                     "• <b>-75 to -100:</b> Governance Red Flag / Heavy Bearish\n"
-                    "• Default Instant Alerts: <b>65+</b> (Red Flags <b>50+</b>, Promoter/Sector <b>55+</b>)",
+                    "• Default Instant Alerts: <b>75+</b> | Watchlist Stocks: <b>50+</b> (All News <b>25+</b> mode Settings me hai)",
                 )
             elif data == "perf:today":
                 send_daily_4pm_report(conn, chat_id=chat_id)
@@ -2574,7 +2634,7 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
                 run_scanner_action(conn, chat_id, data.split(":", 1)[1])
             elif data == "pref:mode_default65":
                 update_subscriber_prefs(conn, chat_id, instant_mode="smart", min_instant_score=DEFAULT_FLASH_SCORE, instant_cap="all", watchlist_only=0, only_top_picks=0)
-                send_telegram_text(chat_id, "✅ <b>All Smart Alerts ON!</b> (65+ Impact + Red Flags 50+ + Watchlist)")
+                send_telegram_text(chat_id, "✅ <b>All Smart Alerts ON!</b> (Strict 75+ Impact & Watchlist)")
             elif data == "pref:mode_all":
                 update_subscriber_prefs(conn, chat_id, instant_mode="all", min_instant_score=NEWSPAPER_MIN_ABS_SCORE, only_top_picks=0)
                 send_telegram_text(chat_id, "⚡ <b>All News Mode ON!</b> (25+ Impact Score turant aayega)")
