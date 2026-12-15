@@ -15,6 +15,7 @@ Requirements:
 from __future__ import annotations
 
 import argparse
+import calendar
 import difflib
 import hashlib
 import html
@@ -1114,25 +1115,71 @@ def parse_exchange_datetime_epoch(raw_dt: str) -> int:
 
 
 def parse_published_epoch(entry: dict) -> int:
-    for k in ("published_parsed", "updated_parsed"):
-        st = entry.get(k)
-        if st:
-            try:
-                return int(time.mktime(st))
-            except Exception:
-                pass
     for k in ("published", "updated", "pubDate"):
         ep = parse_exchange_datetime_epoch(entry.get(k, ""))
         if ep > 0:
             return ep
+    for k in ("published_parsed", "updated_parsed"):
+        st = entry.get(k)
+        if st:
+            try:
+                return int(calendar.timegm(st))
+            except Exception:
+                pass
     return 0
 
 
 def format_published_ist(entry: dict) -> str:
-    ep = parse_published_epoch(entry)
+    ep = int(entry.get("published_epoch") or 0) or parse_published_epoch(entry)
     if ep <= 0:
-        return datetime.now(IST).strftime("%d %b, %I:%M %p IST")
+        return "Live Filing"
     return datetime.fromtimestamp(ep, tz=IST).strftime("%d %b, %I:%M %p IST")
+
+
+def is_stale_event_in_text(text: str) -> bool:
+    """Rejects ANY delayed disclosure or recap (BSE, NSE, Media, PDF) whose trade/event date is >= 1 day old."""
+    t = (text or "").lower()
+    if re.search(r"\b(\d+\s+days?\s+ago|yesterday|last\s+week)\b", t):
+        return True
+    today_dt = datetime.now(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def _is_old(dt: datetime) -> bool:
+        diff = (today_dt - dt).days
+        return 1 <= diff <= 60
+
+    # 1. '10 Dec', '10-Dec-2026', '10 Dec 2026'
+    for m in re.finditer(r"\b(\d{1,2})[-\s/](jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:[-,\s/]+(20\d{2}))?\b", t):
+        try:
+            dt = datetime.strptime(f"{int(m.group(1)):02d}-{m.group(2)[:3].title()}-{int(m.group(3)) if m.group(3) else today_dt.year}", "%d-%b-%Y").replace(tzinfo=IST)
+            if _is_old(dt):
+                return True
+        except Exception:
+            pass
+    # 2. 'December 10', 'December 10, 2026'
+    for m in re.finditer(r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2})(?:,\s*(20\d{2}))?\b", t):
+        try:
+            dt = datetime.strptime(f"{int(m.group(2)):02d}-{m.group(1)[:3].title()}-{int(m.group(3)) if m.group(3) else today_dt.year}", "%d-%b-%Y").replace(tzinfo=IST)
+            if _is_old(dt):
+                return True
+        except Exception:
+            pass
+    # 3. Numeric Indian dates: '10/12/2026', '10-12-2026', '10.12.2026'
+    for m in re.finditer(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b", t):
+        try:
+            dt = datetime.strptime(f"{int(m.group(1)):02d}-{int(m.group(2)):02d}-{int(m.group(3))}", "%d-%m-%Y").replace(tzinfo=IST)
+            if _is_old(dt):
+                return True
+        except Exception:
+            pass
+    # 4. ISO dates: '2026-12-10'
+    for m in re.finditer(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", t):
+        try:
+            dt = datetime.strptime(f"{int(m.group(1))}-{int(m.group(2)):02d}-{int(m.group(3)):02d}", "%Y-%m-%d").replace(tzinfo=IST)
+            if _is_old(dt):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def fetch_bse_direct_json_announcements() -> list[dict]:
@@ -1311,6 +1358,7 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
         if any(k in blob_l for k in ("29(1)", "29(2)", "sast", "acquisition", "disposal", "insider", "promoter")) and ".pdf" in it.get("link", "").lower():
             pdf_txt = extract_pdf_first_pages(it["link"])
             if pdf_txt:
+                it["_pdf_excerpt"] = pdf_txt
                 extra_pdf = f"\n   PDF_EXCERPT: {pdf_txt}"
         lines.append(f"[{idx}] SOURCE: {it['source']} | TITLE: {it['title']}\n   SUMMARY: {it['summary']}{extra_pdf}")
 
@@ -1321,7 +1369,11 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
         "- +50..+74: 1-month bullish catalyst (solid order win, promoter open-market buying, rating upgrade)\n"
         "- +25..+49: Medium-term bullish (MoU capped strictly at <= +25, routine expansion)\n"
         "- -1..-100: Negative mirror; Governance Red Flags (fraud, auditor/CFO resignation, NCLT, default, SEBI ban, promoter pledge/sale) MUST be -75 to -100 with is_red_flag=true.\n"
-        "CRITICAL ZERO-HALLUCINATION RULE: If a filing/news is a DISPOSAL, SALE, DIVESTMENT, OFS, or PLEDGE by promoter/insider, score MUST be NEGATIVE. Never call a sale a buy.\n"
+        "CRITICAL ZERO-HALLUCINATION BUY vs SELL RULE:\n"
+        "- If text/PDF explicitly says ACQUIRED / PURCHASE / BOUGHT: sentiment MUST be POSITIVE (+) and summary MUST say bought/acquired (NEVER sell).\n"
+        "- If text/PDF explicitly says DISPOSAL / SOLD / DIVESTMENT / OFS / PLEDGE: score MUST be NEGATIVE (-). Never call a sale a buy.\n"
+        "- If a Reg 29(1)/29(2)/SAST filing does NOT clearly state whether shares were bought or sold, NEVER guess — set impact_score = 0 (Neutral) and say 'Details PDF me check karein'.\n"
+        "DELAYED/TINY FILING RULE: If an insider/SAST/pledge disclosure is for a trade done >=2 days ago OR a tiny routine deal (<Rs 50 Lakh / <0.1% stake), cap |impact_score| <= 20.\n"
         "Write crisp 1-2 line Hinglish summary_hinglish with exact ₹ figures/numbers if present.\n\n"
         + "\n\n".join(lines)
     )
@@ -2832,9 +2884,11 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
                             )
                         conn.commit()
 
-                # Strict 5-Minute Freshness Gate for Instant Flash Alerts
+                # Strict 5-Minute Freshness Gate + Stale Underlying Trade Date Check
                 pub_ep = int(item.get("published_epoch") or 0)
                 if pub_ep <= 0 or (now_ts - pub_ep) > INSTANT_MAX_AGE_SECONDS:
+                    continue
+                if is_stale_event_in_text(f"{item['title']} {item.get('summary', '')} {item.get('_pdf_excerpt', '')} {a.summary_hinglish}"):
                     continue
 
                 eligible = [s for s in subs if should_send_instant_to_user(s, a, item)]
