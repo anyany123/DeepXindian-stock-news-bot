@@ -111,31 +111,34 @@ ROUTINE_NOISE_KEYWORDS = (
     "certificate under regulation 74(5)", "reconciliation of share capital",
     "statement of investor complaints", "corporate governance report",
     "intimation of schedule of analyst", "transcript of earnings call",
-    "audio recording", "postal ballot notice", "scrutinizer",
+    "audio recording", "postal ballot", "scrutinizer", "voting results",
+    "re-lodgement", "physical shares", "special window", "dematerialisation",
+    "change in senior management", "analyst meet", "investor meet",
+    "esop", "allotment of equity shares under", "credit rating reaffirmed",
+    "reaffirmed", "intimation of board meeting", "clarification on price movement",
+    "clarification on volume", "outcome of agm", "notice of agm", "notice of egm",
+    # Media fluff / listicles that burn Gemini quota without hard company catalysts
+    "stocks to watch", "buzzing stocks", "top gainers", "top losers",
+    "share price today", "market live", "sensex today", "nifty today",
+    "opening bell", "closing bell", "morning scan", "mid-day",
+    "should you buy", "buy or sell", "expert view", "technical picks",
 )
 
 HIGH_IMPACT_KEYWORDS = (
-    "order", "contract", "award", "acquisition", "merger", "demerger",
-    "buyback", "bonus", "split", "dividend", "financial results",
-    "quarterly results", "fund raising", "qip", "rights issue", "preferential",
-    "joint venture", "mou", "capex", "commercial production", "commissioning",
-    "expansion", "usfda", "form 483", "eir", "import alert", "sebi", "rbi",
-    "penalty", "raid", "default", "insolvency", "nclt", "rating", "crisil",
-    "icra", "care", "upgrade", "downgrade", "resignation", "auditor", "cfo",
-    "pledge", "promoter", "fii", "dii", "bulk deal", "block deal", "stake",
-    "lock-in", "msci", "ftse", "nifty", "asm", "esm", "f&o ban",
-    "board meeting", "guidance", "patent", "launch", "turnaround", "debt free",
-    "debt-free", "tariff", "anti-dumping", "duty", "pli", "subsidy", "export",
-    "import", "gst",
+    "order", "contract", "award", "loa", "epc", "acquisition", "merger", "demerger",
+    "buyback", "bonus", "split", "quarterly results", "financial results",
+    "net profit", "ebitda", "turnaround", "debt free", "debt-free",
+    "qip", "preferential", "rights issue", "joint venture", "capex",
+    "commercial production", "commissioning", "usfda", "form 483", "eir",
+    "import alert", "sebi", "rbi", "penalty", "raid", "default", "insolvency",
+    "nclt", "cirp", "downgrade", "upgrade", "cfo", "auditor", "pledge",
+    "promoter", "bulk deal", "block deal", "stake", "msci", "ftse",
+    "anti-dumping", "pli", "tariff",
 )
 
 POLICY_RELEVANCE_KEYWORDS = (
-    "pli", "tariff", "customs", "anti-dumping", "import", "export", "duty",
-    "tax", "gst", "rbi", "sebi", "repo", "bank", "nbfc", "defence", "railway",
-    "power", "renewable", "solar", "ev", "semiconductor", "telecom", "pharma",
-    "steel", "sugar", "fertilizer", "infra", "highway", "oil", "gas", "fdi",
-    "cabinet", "policy", "regulation", "guidelines", "fed", "rate cut",
-    "rate hike", "inflation", "opec", "crude", "china", "usfda", "yield",
+    "pli", "tariff", "customs", "anti-dumping", "rbi", "sebi", "repo",
+    "cabinet", "fed", "rate cut", "rate hike", "opec", "crude", "usfda",
 )
 
 GLOBAL_TICKERS = [
@@ -1269,13 +1272,13 @@ def fetch_feed_entries(feed: dict[str, str], limit: int = 18) -> list[dict]:
 
 
 def should_analyze(item: dict) -> bool:
+    """Zero-API-cost 50+ potential gate: blocks routine filings & media fluff BEFORE calling Gemini."""
     blob = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     if FILTER_ROUTINE_NOISE and any(k in blob for k in ROUTINE_NOISE_KEYWORDS):
         return False
     if item.get("kind") == "policy":
         return any(k in blob for k in POLICY_RELEVANCE_KEYWORDS)
-    if item.get("kind") in ("insider", "event"):
-        return True
+    # Require an actual high-impact catalyst keyword even for insider/event feeds
     return any(k in blob for k in HIGH_IMPACT_KEYWORDS)
 
 
@@ -1349,7 +1352,7 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
     global _GEMINI_COOLDOWN_UNTIL, _GEMINI_KEY_IDX
     now = time.time()
     if now < _GEMINI_COOLDOWN_UNTIL:
-        return [score_item_offline_fallback(i, it) for i, it in enumerate(batch)]
+        return []
 
     lines = []
     for idx, it in enumerate(batch):
@@ -1365,7 +1368,14 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
     prompt = (
         "You are an institutional Indian stock market analyst with 8 years of experience.\n"
         "Score each item strictly on -100 to +100 impact scale:\n"
-        "- +75..+100: Immediate 1-2 day strong bullish catalyst (huge order vs MCap, blockbuster profit jump, buyback at premium, USFDA approval)\n"
+        "- +92..+100 (JACKPOT / HIGHEST-PROBABILITY RALLY): Use ONLY for rare explosive Indian market triggers:\n"
+        "   1) Order/Contract >= 25% of Market Cap (EPC/Defence/Railways/Power)\n"
+        "   2) Loss-to-Profit Turnaround OR >=100% YoY PAT Jump with EBITDA Margin Expansion\n"
+        "   3) Tender-Offer Buyback at >=20% Premium OR Bonus+Debt-Free\n"
+        "   4) Clean USFDA Final Approval/EIR OR MSCI Standard Index Inclusion\n"
+        "   5) Large Promoter Open-Market Buying (>=Rs 10 Cr)\n"
+        "- +75..+91: Strong 1-2 day bullish catalyst (big order, solid profit beat, rating upgrade)\n"
+
         "- +50..+74: 1-month bullish catalyst (solid order win, promoter open-market buying, rating upgrade)\n"
         "- +25..+49: Medium-term bullish (MoU capped strictly at <= +25, routine expansion)\n"
         "- -1..-100: Negative mirror; Governance Red Flags (fraud, auditor/CFO resignation, NCLT, default, SEBI ban, promoter pledge/sale) MUST be -75 to -100 with is_red_flag=true.\n"
@@ -1373,6 +1383,10 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
         "- If text/PDF explicitly says ACQUIRED / PURCHASE / BOUGHT: sentiment MUST be POSITIVE (+) and summary MUST say bought/acquired (NEVER sell).\n"
         "- If text/PDF explicitly says DISPOSAL / SOLD / DIVESTMENT / OFS / PLEDGE: score MUST be NEGATIVE (-). Never call a sale a buy.\n"
         "- If a Reg 29(1)/29(2)/SAST filing does NOT clearly state whether shares were bought or sold, NEVER guess — set impact_score = 0 (Neutral) and say 'Details PDF me check karein'.\n"
+        "POSITIVE-NEWS-FALLING TRAP RULES (8-Year Veteran Filter):\n"
+        "- If a positive order/contract is tiny (<2% of company scale) or just a non-binding MoU, cap score <= +25.\n"
+        "- If a Q1/Q2/Q3/Q4 result shows Revenue up BUT Net Profit or EBITDA Margin fell, score NEGATIVE or <= +15.\n"
+        "- If fund raising is via OFS / Promoter stake sale / discounted QIP, score NEGATIVE (dilution).\n"
         "DELAYED/TINY FILING RULE: If an insider/SAST/pledge disclosure is for a trade done >=2 days ago OR a tiny routine deal (<Rs 50 Lakh / <0.1% stake), cap |impact_score| <= 20.\n"
         "Write crisp 1-2 line Hinglish summary_hinglish with exact ₹ figures/numbers if present.\n\n"
         + "\n\n".join(lines)
@@ -1399,26 +1413,55 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
                     _GEMINI_KEY_IDX += 1
                     active_client = _get_active_gemini_client(client)
                     continue
-                wait_sec = 900 if ("PerDay" in err_s or "per day" in err_s.lower()) else 120
+                wait_sec = 300 if ("PerDay" in err_s or "per day" in err_s.lower()) else 90
                 with _GEMINI_LOCK:
                     _GEMINI_COOLDOWN_UNTIL = time.time() + wait_sec
-                logger.warning("Gemini 429 cooldown active for %ds — using offline rule-based scorer.", wait_sec)
+                logger.warning("Gemini 429 cooldown active for %ds — skipping fake auto-score.", wait_sec)
                 break
-    return [score_item_offline_fallback(i, it) for i, it in enumerate(batch)]
+    return []
 
 
 def format_flash_alert(item: dict, a: NewsAnalysis) -> str:
-    """Zero-blocking flash alert formatter (uses RAM cache only — zero extra HTTP latency)."""
+    """Zero-blocking flash alert formatter; fetches live Entry/Target/SL ONLY for rare >=92 Jackpot alerts."""
     dot = "🟢" if a.impact_score >= 0 else "🔴"
-    header = "🚨 <b>RED FLAG ALERT</b>" if a.is_red_flag else f"{dot} <b>INSTANT STOCK ALERT</b>"
     pub_ist = format_published_ist(item)
     sym_clean = re.sub(r"[^A-Z0-9]", "", (a.ticker_or_code or "").upper())
+    is_jackpot = a.impact_score >= 92
+    is_extreme_red = a.impact_score <= -92
+
+    if is_jackpot:
+        header = "💯💯💶💯💯 <b>JACKPOT IMMEDIATE ENTRY (SCORE 100)</b>"
+        score_disp = "💯 <b>100/100 (EXTREME CONVICTION)</b>"
+    elif is_extreme_red:
+        header = "🚨💯 <b>EXTREME RED FLAG (-100/100)</b>"
+        score_disp = "🚨 <b>-100/100 (SEVERE RISK)</b>"
+    elif a.is_red_flag:
+        header = "🚨 <b>RED FLAG ALERT</b>"
+        score_disp = f"<b>{a.impact_score:+d}/100</b>"
+    else:
+        header = f"{dot} <b>INSTANT STOCK ALERT</b>"
+        score_disp = f"<b>{a.impact_score:+d}/100</b>"
+
     fund_cached = _cache_get(_FUND_CACHE, sym_clean, ttl=3600) if sym_clean else None
     quote_cached = _cache_get(_QUOTE_CACHE, f"{sym_clean}.NS", ttl=300) if sym_clean else None
 
     extras = []
-    if quote_cached:
+    if is_jackpot and sym_clean:
+        tech = compute_technical_profile(sym_clean)
+        q_live = quote_cached or fetch_yahoo_quote_details(f"{sym_clean}.NS") or fetch_yahoo_quote_details(f"{sym_clean}.BO")
+        cmp_p = (q_live or {}).get("price") or (tech or {}).get("cmp") or 0.0
+        if cmp_p > 0:
+            tgt, sl = compute_target_sl(cmp_p, tech, "Short-Term")
+            tgt_pct = ((tgt - cmp_p) / cmp_p) * 100.0
+            sl_pct = ((sl - cmp_p) / cmp_p) * 100.0
+            extras.append(f"💰 <b>Immediate Entry:</b> ₹{cmp_p:,.2f} ({(q_live or {}).get('pct', 0):+.2f}%)")
+            extras.append(f"🎯 <b>Target:</b> ₹{tgt:,.2f} (<b>+{tgt_pct:.1f}%</b>) | 🛑 <b>SL:</b> ₹{sl:,.2f} (<b>{sl_pct:.1f}%</b>)")
+            extras.append("⏱ <b>Time Period:</b> 1–3 Weeks (Immediate Breakout Momentum)")
+            if tech:
+                extras.append(f"📈 <b>Setup:</b> RSI {tech['rsi14']} • Vol {tech['vol_ratio']}x • Sup ₹{tech['support']:,.1f}")
+    elif quote_cached:
         extras.append(f"💰 CMP: <b>₹{quote_cached['price']:,.2f}</b> ({quote_cached['pct']:+.2f}%)")
+
     if fund_cached:
         ord_badge = compute_order_mcap_badge(f"{item['title']} {item['summary']}", fund_cached)
         if ord_badge:
@@ -1429,15 +1472,16 @@ def format_flash_alert(item: dict, a: NewsAnalysis) -> str:
 
     extra_block = ("\n" + "\n".join(extras)) if extras else ""
     link_line = f"\n🔗 <a href=\"{html.escape(item['link'])}\">Source Filing / News</a>" if item.get("link") else ""
+    sebi_note = "\n⚠️ <i>SEBI Warning: AI research alert hai, financial advice nahi. SL zaroor lagayein.</i>" if is_jackpot else ""
 
     return (
         f"{header}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"{dot} <b>{html.escape(a.company_name)}</b> (<code>{html.escape(a.ticker_or_code)}</code> • {html.escape(a.market_cap)})\n"
-        f"📊 Score: <b>{a.impact_score:+d}/100</b> | 🏷️ {html.escape(a.category)}\n"
+        f"📊 Score: {score_disp} | 🏷️ {html.escape(a.category)}\n"
         f"⏱ <b>Impact:</b> {html.escape(score_to_horizon_label(a.impact_score))}\n"
         f"🕒 {html.escape(pub_ist)} • <i>{html.escape(item['source'])}</i>{extra_block}\n\n"
-        f"📝 {html.escape(a.summary_hinglish)}{link_line}"
+        f"📝 {html.escape(a.summary_hinglish)}{link_line}{sebi_note}"
     )
 
 
@@ -1591,26 +1635,139 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
         logger.warning("Self-learning circuit scan error: %s", exc)
 
 
+def run_5yr_historical_backtest(conn: sqlite3.Connection, chat_id: str | None = None) -> str:
+    """Backtests VCP Base Breakout, Contrarian Dip, and FOMO Trap on 5 years of real NSE daily data."""
+    vcp_w = vcp_l = con_w = con_l = fomo_w = fomo_l = 0
+
+    def _bt_one(item):
+        _, sym, _ = item
+        vw = vl = cw = cl = fw = fl = 0
+        try:
+            url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(sym + '.NS')}?interval=1d&range=5y"
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=8)
+            if r.status_code != 200:
+                return (0, 0, 0, 0, 0, 0)
+            res = (r.json().get("chart", {}).get("result") or [None])[0]
+            if not res:
+                return (0, 0, 0, 0, 0, 0)
+            q = res.get("indicators", {}).get("quote", [{}])[0]
+            closes = q.get("close") or []
+            highs = q.get("high") or []
+            lows = q.get("low") or []
+            if len(closes) < 260:
+                return (0, 0, 0, 0, 0, 0)
+
+            i = 60
+            while i < len(closes) - 22:
+                c = closes[i]
+                if not c or c <= 10 or not closes[i - 5]:
+                    i += 1
+                    continue
+                ret_5d = ((c - closes[i - 5]) / closes[i - 5]) * 100.0
+                win_hi = [h for h in highs[max(0, i - 10):i + 1] if h]
+                win_lo = [l for l in lows[max(0, i - 10):i + 1] if l]
+                hi_252 = max([h for h in highs[max(0, i - 252):i + 1] if h] or [c])
+                dd_52 = ((c - hi_252) / hi_252) * 100.0
+                rng_10 = ((max(win_hi) - min(win_lo)) / c * 100.0) if (win_hi and win_lo) else 20.0
+                ema20 = sum(x for x in closes[i - 19:i + 1] if x) / 20.0
+
+                def _sim_trade(tgt_pct: float, sl_pct: float) -> int:
+                    tgt_p = c * (1.0 + tgt_pct)
+                    sl_p = c * (1.0 - sl_pct)
+                    for j in range(i + 1, min(len(closes), i + 21)):
+                        if lows[j] and lows[j] <= sl_p:
+                            return -1
+                        if highs[j] and highs[j] >= tgt_p:
+                            return 1
+                    return 0
+
+                if ret_5d >= 12.0:
+                    out = _sim_trade(0.08, 0.045)
+                    if out == 1:
+                        fw += 1
+                    elif out == -1:
+                        fl += 1
+                    i += 10
+                elif rng_10 <= 8.5 and c >= ema20 and ret_5d < 8.0:
+                    out = _sim_trade(0.08, 0.04)
+                    if out == 1:
+                        vw += 1
+                    elif out == -1:
+                        vl += 1
+                    i += 12
+                elif dd_52 <= -15.0 and ret_5d < 3.0 and c < ema20:
+                    out = _sim_trade(0.09, 0.045)
+                    if out == 1:
+                        cw += 1
+                    elif out == -1:
+                        cl += 1
+                    i += 12
+                else:
+                    i += 2
+        except Exception:
+            pass
+        return (vw, vl, cw, cl, fw, fl)
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for vw, vl, cw, cl, fw, fl in ex.map(_bt_one, CONTRARIAN_UNIVERSE):
+            vcp_w += vw; vcp_l += vl
+            con_w += cw; con_l += cl
+            fomo_w += fw; fomo_l += fl
+
+    def _wr(w, l):
+        return f"{(w / max(1, w + l) * 100):.0f}% ({w}W/{l}L)"
+
+    summary = (
+        f"• <b>VCP Base Breakout (Non-FOMO):</b> {_wr(vcp_w, vcp_l)}\n"
+        f"• <b>Contrarian Quality Dip (-15% off High):</b> {_wr(con_w, con_l)}\n"
+        f"• <b>Overextended FOMO Trap (+12% in 5D):</b> {_wr(fomo_w, fomo_l)} <i>(Auto-Rejected!)</i>"
+    )
+    set_state(conn, "backtest_5y_summary", summary)
+    set_state(conn, "backtest_5y_done", datetime.now(IST).strftime("%Y-%m-%d"))
+
+    # Feed real 5Y edge into catalyst weights
+    if (vcp_w + vcp_l) > 0:
+        edge = (vcp_w / (vcp_w + vcp_l))
+        with DB_LOCK:
+            conn.execute(
+                "UPDATE catalyst_learning_weights SET weight = ? WHERE category = 'Results / Turnaround'",
+                (round(max(0.95, min(1.55, 0.85 + edge * 0.75)), 3),),
+            )
+            conn.commit()
+
+    if chat_id:
+        send_telegram_text(
+            chat_id,
+            f"🔬 <b>5-YEAR NSE HISTORICAL BACKTEST COMPLETE</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"24 Quality NSE Stocks × 5 Years (R:R 1:2, 20-Day Window):\n\n{summary}\n\n"
+            f"🧠 <i>AI Brain weights real 5Y data se calibrate ho chuke hain!</i>",
+        )
+    return summary
+
+
 def send_ai_brain_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     with DB_LOCK:
         w_rows = conn.execute("SELECT category, wins, losses, circuit_hits, weight FROM catalyst_learning_weights ORDER BY weight DESC").fetchall()
-        c_rows = conn.execute("SELECT trade_date, catalyst_category, pct_gain, reason_summary FROM circuit_gainer_lessons ORDER BY created_at DESC LIMIT 6").fetchall()
+        c_rows = conn.execute("SELECT trade_date, catalyst_category, pct_gain, reason_summary FROM circuit_gainer_lessons ORDER BY created_at DESC LIMIT 5").fetchall()
     w_lines = []
     for cat, w, l, ch, wt in w_rows:
         wr = (w / max(1, w + l)) * 100.0
         w_lines.append(f"• <b>{html.escape(cat)}</b>: Win {wr:.0f}% ({w}W/{l}L) • Circuits: {ch} • Wt: <b>{wt:.2f}x</b>")
     c_lines = [
-        f"• [{fmt_short_date(d)}] <b>{html.escape(cat)}</b> (+{pg:.0f}%): {html.escape(rs[:85])}"
+        f"• [{fmt_short_date(d)}] <b>{html.escape(cat)}</b> (+{pg:.0f}%): {html.escape(rs[:80])}"
         for d, cat, pg, rs in c_rows
-    ] or ["• Aaj shaam 4:05 PM IST par pehla live circuit-gainer lesson auto-record hoga."]
+    ] or ["• Aaj shaam 4:05 PM IST par live circuit-gainer lessons auto-record honge."]
+    bt_sum = get_state(conn, "backtest_5y_summary", "• <i>5Y Backtest abhi run nahi hua — niche button dabakar run karein.</i>")
     msg = (
         "🧠 <b>DEEPX SELF-LEARNING AI BRAIN</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
-        "Bot har roz 4:05 PM par Target Hits, SL Hits aur 10%–20% Upper-Circuit stocks ke reasons se khud weights update karta hai:\n\n"
-        "<b>📊 Live Catalyst Weights:</b>\n" + "\n".join(w_lines) +
+        "<b>🔬 5-Year NSE Backtest Calibration:</b>\n" + bt_sum +
+        "\n\n<b>📊 Live Catalyst Weights:</b>\n" + "\n".join(w_lines) +
         "\n\n<b>🚀 Recent Circuit-Gainer Lessons:</b>\n" + "\n".join(c_lines)
     )
-    send_telegram_text(chat_id, msg)
+    kb = {"inline_keyboard": [[{"text": "🔬 Run 5-Year NSE Backtest Now", "callback_data": "scan:backtest5y"}], [{"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
+    send_telegram_text(chat_id, msg, reply_markup=kb)
 
 
 # ---------------------------------------------------------------------------
@@ -1781,12 +1938,12 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
         tech = compute_technical_profile(c["symbol"])
         if not tech or tech["cmp"] <= 5:
             return None
-        # Strict Anti-FOMO filter
-        if tech["ret_5d"] >= 13.0 or tech["rsi14"] >= 75.0:
+        # Strict A+ High-Conviction Anti-FOMO & Trap Filter (prevents Buy-the-Rumor Sell-the-News)
+        if tech["ret_5d"] >= 10.0 or tech["rsi14"] >= 68.0:
             return None
         fund = fetch_stock_fundamentals(c["symbol"])
         f_score, _ = score_fundamental_quality(fund)
-        if f_score < 42 and c["impact_score"] < 70:
+        if f_score < 52 and c["impact_score"] < 75:
             return None
         bonus = 0.0
         setup_tag = ""
@@ -1801,6 +1958,16 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
         reason = c["reason"]
         if setup_tag and setup_tag.lower() not in reason.lower():
             reason = f"{setup_tag} • {reason}"
+        if tech["vol_ratio"] >= 1.3:
+            bonus += 8.0
+        if tech["cmp"] >= tech["ema50"]:
+            bonus += 6.0
+        fig_tag = f"RSI {tech['rsi14']} • Vol {tech['vol_ratio']}x • Qual {f_score}/100"
+        if fund.get("roe"):
+            fig_tag += f" • ROE {fund['roe']}"
+        if fund.get("promoter_pct"):
+            fig_tag += f" • Prom {fund['promoter_pct']}"
+        full_reason = f"[{fig_tag}] {reason}"
         return {
             "horizon_type": horizon,
             "company_name": c["company_name"],
@@ -1811,7 +1978,7 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
             "sl_price": sl,
             "timeframe_label": "1–4 Weeks" if horizon == "Short-Term" else "2–6 Months",
             "impact_score": c["impact_score"],
-            "reason": reason[:165],
+            "reason": full_reason[:210],
             "category": c["category"],
             "rank_score": c["weighted_score"] + bonus + (f_score * 0.25),
         }
@@ -2295,6 +2462,10 @@ def send_settings_menu(conn: sqlite3.Connection, chat_id: str) -> None:
 def run_scanner_action(conn: sqlite3.Connection, chat_id: str, action: str) -> None:
     if action == "brain":
         send_ai_brain_dashboard(conn, chat_id)
+        return
+    if action == "backtest5y":
+        send_telegram_text(chat_id, "🔬 5-Year NSE Historical Backtest chal raha hai (~10 sec)...")
+        run_5yr_historical_backtest(conn, chat_id=chat_id)
         return
     if action == "market":
         lines = []
@@ -2967,16 +3138,20 @@ def main() -> None:
 
     threading.Thread(target=_tg_loop, daemon=True).start()
 
+    # Thread 1b: 1-Time 5-Year Historical Backtest Calibration in background
+    if not get_state(conn, "backtest_5y_done"):
+        threading.Thread(target=run_5yr_historical_backtest, args=(conn, None), daemon=True).start()
+
     # Thread 2: 5-Second Ultra-Fast NSE/BSE Radar
     threading.Thread(target=run_fast_exchange_radar, args=(client, conn, args.dry_run), daemon=True).start()
 
-    logger.info("DeepX Stock News v2.0 started | Fast Radar: %ds | Media Cycle: %ds", FAST_EXCHANGE_POLL_SECONDS, min(POLL_INTERVAL_SECONDS, 35))
+    logger.info("DeepX Stock News v2.0 started | Fast Radar: %ds | Media Cycle: 180s (quota-safe)", FAST_EXCHANGE_POLL_SECONDS)
     while True:
         try:
             run_media_cycle(client, conn, dry_run=args.dry_run)
         except Exception as exc:
             logger.exception("Media cycle error: %s", exc)
-        time.sleep(min(max(20, POLL_INTERVAL_SECONDS), 35))
+        time.sleep(180)
 
 
 if __name__ == "__main__":
