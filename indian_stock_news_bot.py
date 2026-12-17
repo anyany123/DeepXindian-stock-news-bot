@@ -421,6 +421,30 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS daily_fno_picks (
+            pick_date TEXT PRIMARY KEY,
+            symbol TEXT,
+            strike REAL,
+            opt_type TEXT,
+            expiry TEXT,
+            lot_size INTEGER,
+            spot_entry REAL,
+            entry_premium REAL,
+            lot_cost REAL,
+            sl_premium REAL,
+            t1_premium REAL,
+            t2_premium REAL,
+            reason TEXT,
+            status TEXT DEFAULT 'OPEN',
+            last_premium REAL DEFAULT 0,
+            max_high_premium REAL DEFAULT 0,
+            max_high_pct REAL DEFAULT 0,
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS bulk_deal_alerts (
             deal_key TEXT PRIMARY KEY,
             trade_date TEXT,
@@ -2153,6 +2177,167 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
     return final_picks
 
 
+def build_and_save_daily_fno_pick(conn: sqlite3.Connection) -> dict | None:
+    """Builds & saves 1 fixed ₹10K–₹15K F&O Option Buying pick for today (never overwrites once saved)."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    with DB_LOCK:
+        row = conn.execute(
+            "SELECT pick_date, symbol, strike, opt_type, expiry, lot_size, spot_entry, entry_premium, lot_cost, sl_premium, t1_premium, t2_premium, reason, status, last_premium, max_high_premium, max_high_pct FROM daily_fno_picks WHERE pick_date = ?",
+            (today_str,),
+        ).fetchone()
+    if row:
+        return {
+            "pick_date": row[0], "symbol": row[1], "strike": row[2], "opt_type": row[3], "expiry": row[4],
+            "lot_size": row[5], "spot_entry": row[6], "entry_premium": row[7], "lot_cost": row[8],
+            "sl_premium": row[9], "t1_premium": row[10], "t2_premium": row[11], "reason": row[12],
+            "status": row[13], "last_premium": row[14], "max_high_premium": row[15], "max_high_pct": row[16],
+        }
+
+    q_vix = fetch_yahoo_quote_details("^INDIAVIX")
+    vix_val = float(q_vix["price"]) if q_vix else 13.5
+    candidates = list(FNO_SCAN_UNIVERSE)
+    try:
+        with DB_LOCK:
+            nr = conn.execute(
+                "SELECT DISTINCT ticker FROM digest_queue WHERE created_at >= ? AND ABS(score) >= 60 ORDER BY ABS(score) DESC LIMIT 8",
+                (int(time.time()) - 86400,),
+            ).fetchall()
+        for (tk,) in nr:
+            t_up = re.sub(r"[^A-Z0-9&-]", "", (tk or "").upper())
+            if t_up and t_up not in candidates and t_up not in ("NA", "NONE", "MACRO"):
+                candidates.insert(0, t_up)
+    except Exception:
+        pass
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        results = list(ex.map(lambda s: _evaluate_fno_budget_symbol(s, vix_val, 15000.0), candidates[:14]))
+    valid = [r for r in results if r]
+    if not valid:
+        return None
+    valid.sort(key=lambda x: x["score"], reverse=True)
+    best = valid[0]
+    oc = best["oc"]
+    pick = best["pick"]
+    opt_type = "CE" if best["signal"] == "BUY_CE" else "PE"
+    ltp = float(pick["ltp"])
+    lot_cost = float(pick["cost"])
+    tech_d = compute_technical_profile(best["symbol"]) if best["symbol"] not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
+    lvls_d = _compute_dynamic_option_levels(float(best["spot"]), float(pick["strike"]), opt_type, ltp, float(oc["sup_strike"]), float(oc["res_strike"]), tech=tech_d)
+    sl_p = lvls_d["sl_p"]
+    t1_p = lvls_d["t1_p"]
+    t2_p = lvls_d["t2_p"]
+    best["reason"] = f"{lvls_d['pattern']} • {best['reason']}"
+    now_ts = int(time.time())
+
+    with DB_LOCK:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO daily_fno_picks
+            (pick_date, symbol, strike, opt_type, expiry, lot_size, spot_entry, entry_premium, lot_cost, sl_premium, t1_premium, t2_premium, reason, status, last_premium, max_high_premium, max_high_pct, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 0.0, ?)
+            """,
+            (today_str, best["symbol"], float(pick["strike"]), opt_type, oc["expiry"], int(oc["lot"]), float(best["spot"]), ltp, lot_cost, sl_p, t1_p, t2_p, best["reason"], ltp, ltp, now_ts),
+        )
+        conn.commit()
+
+    return {
+        "pick_date": today_str, "symbol": best["symbol"], "strike": float(pick["strike"]), "opt_type": opt_type,
+        "expiry": oc["expiry"], "lot_size": int(oc["lot"]), "spot_entry": float(best["spot"]),
+        "entry_premium": ltp, "lot_cost": lot_cost, "sl_premium": sl_p, "t1_premium": t1_p, "t2_premium": t2_p,
+        "reason": best["reason"], "status": "OPEN", "last_premium": ltp, "max_high_premium": ltp, "max_high_pct": 0.0,
+    }
+
+
+def format_daily_fno_pick_card(p: dict) -> str:
+    icon = "🟢" if p["opt_type"] == "CE" else "🔴"
+    return (
+        f"\n\n🎯 <b>FIXED DAILY F&O PICK (₹10K–₹15K Budget)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"{icon} <b>BUY {p['symbol']} {p['strike']:,.0f} {p['opt_type']}</b> (Exp {p['expiry']})\n"
+        f"💰 <b>Entry Premium:</b> ₹{p['entry_premium']:,.1f} | <b>1 Lot ({p['lot_size']} Qty • Live):</b> ₹{p['lot_cost']:,.0f}\n"
+        f"🛑 <b>SL:</b> ₹{p['sl_premium']:,.1f} ({round((p['sl_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%) | 🎯 <b>T1:</b> ₹{p['t1_premium']:,.1f} (+{round((p['t1_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%) | <b>T2:</b> ₹{p['t2_premium']:,.1f} (+{round((p['t2_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%)\n"
+        f"📝 <b>Logic:</b> {html.escape(p['reason'])}\n"
+        f"⚠️ <i>SEBI Warning: Research setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
+    )
+
+
+def _fetch_option_ltp_and_high(symbol: str, expiry: str, strike: float, opt_type: str) -> tuple[float, float]:
+    """Fetches (ltp, intraday_high) for a specific option contract from NSE."""
+    try:
+        sym = symbol.strip().upper()
+        is_idx = sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
+        url = (
+            f"https://www.nseindia.com/api/option-chain-indices?symbol={quote_plus(sym)}"
+            if is_idx
+            else f"https://www.nseindia.com/api/option-chain-equities?symbol={quote_plus(sym)}"
+        )
+        headers = {**HTTP_HEADERS, "Accept": "application/json, text/plain, */*", "Referer": "https://www.nseindia.com/option-chain"}
+        r = _NSE_SESSION.get(url, headers=headers, timeout=8)
+        if r.status_code in (401, 403):
+            _NSE_SESSION.get("https://www.nseindia.com", headers=HTTP_HEADERS, timeout=5)
+            r = _NSE_SESSION.get(url, headers=headers, timeout=8)
+        if r.status_code != 200:
+            return (0.0, 0.0)
+        rows = (r.json().get("records") or {}).get("data") or []
+        for row in rows:
+            if row.get("expiryDate") == expiry and abs(float(row.get("strikePrice") or 0) - float(strike)) < 0.01:
+                leg = row.get(opt_type.upper()) or {}
+                ltp = float(leg.get("lastPrice") or 0.0)
+                hi = float(leg.get("highPrice") or leg.get("dayHigh") or ltp)
+                return (ltp, max(ltp, hi))
+    except Exception:
+        pass
+    return (0.0, 0.0)
+
+
+def refresh_and_format_daily_fno_report(conn: sqlite3.Connection) -> str:
+    """Refreshes today's fixed daily F&O pick with live LTP + Max High for the 4 PM Day-End report."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    with DB_LOCK:
+        row = conn.execute(
+            "SELECT symbol, strike, opt_type, expiry, lot_size, entry_premium, sl_premium, t1_premium, t2_premium, last_premium, max_high_premium FROM daily_fno_picks WHERE pick_date = ?",
+            (today_str,),
+        ).fetchone()
+    if not row:
+        return ""
+    sym, strike, opt_t, exp, lot, entry_p, sl_p, t1_p, t2_p, last_p, prev_hi = row
+    ltp, hi = _fetch_option_ltp_and_high(sym, exp, strike, opt_t)
+    if ltp <= 0:
+        ltp = float(last_p or entry_p)
+    max_hi = max(float(prev_hi or entry_p), float(hi or ltp), ltp)
+    pct_close = ((ltp - entry_p) / entry_p * 100.0) if entry_p > 0 else 0.0
+    max_hi_pct = ((max_hi - entry_p) / entry_p * 100.0) if entry_p > 0 else 0.0
+
+    if max_hi >= t2_p:
+        status = "TARGET2_HIT"
+        badge = "💥 TARGET 2 HIT"
+    elif max_hi >= t1_p:
+        status = "TARGET1_HIT"
+        badge = "🎯 TARGET 1 HIT"
+    elif ltp <= sl_p:
+        status = "SL_HIT"
+        badge = "🛑 SL HIT"
+    else:
+        status = "OPEN"
+        badge = "🟢 OPEN / FLAT"
+
+    with DB_LOCK:
+        conn.execute(
+            "UPDATE daily_fno_picks SET status = ?, last_premium = ?, max_high_premium = ?, max_high_pct = ? WHERE pick_date = ?",
+            (status, ltp, max_hi, max_hi_pct, today_str),
+        )
+        conn.commit()
+
+    return (
+        f"\n\n🎯 <b>DAILY F&O PICK RESULT ({fmt_short_date(today_str)})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• <b>{sym} {strike:,.0f} {opt_t}</b> (Exp {exp} • {lot} Qty)\n"
+        f"• <b>Entry:</b> ₹{entry_p:,.1f} → <b>Close/LTP:</b> ₹{ltp:,.1f} (<b>{pct_close:+.1f}%</b>)\n"
+        f"• <b>🚀 Max High Today:</b> ₹{max_hi:,.1f} (<b>{max_hi_pct:+.1f}%</b>)\n"
+        f"• <b>Status:</b> {badge}"
+    )
+
+
 def send_daily_top_picks(conn: sqlite3.Connection, chat_id: str, lookback_hours: int = 36) -> None:
     """Sends ONLY Today's Clean Top Picks — zero monthly/yesterday clutter mixed in."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -2184,6 +2369,12 @@ def send_daily_top_picks(conn: sqlite3.Connection, chat_id: str, lookback_hours:
 
     if st_list:
         send_telegram_text(chat_id, f"⚡ <b>TODAY'S SHORT-TERM PICKS ({today_lbl})</b>\n━━━━━━━━━━━━━━━━━━\n\n" + _fmt(st_list))
+    try:
+        fno_p = build_and_save_daily_fno_pick(conn)
+        if fno_p:
+            send_telegram_text(chat_id, format_daily_fno_pick_card(fno_p).strip())
+    except Exception:
+        pass
 
     footer = "\n\n⚠️ <i>SEBI Warning: Yeh sirf live news & technical/fundamental AI research hai, SEBI-registered advice nahi. Stop-Loss zaroor lagayein.</i>"
     kb = {
@@ -2255,6 +2446,7 @@ def send_daily_4pm_report(conn: sqlite3.Connection, chat_id: str | None = None, 
         f"━━━━━━━━━━━━━━━━━━\n"
         f"Summary: <b>{len(rows)} Picks</b> | 💥 Target Hit: <b>{hits}</b> | 🛑 SL Hit: <b>{sls}</b>\n\n"
         + "\n".join(lines)[:3300]
+        + (refresh_and_format_daily_fno_report(conn) or "")
         + "\n\n⚠️ <i>Yeh live performance tracking hai, SEBI advice nahi.</i>"
     )
     if chat_id:
@@ -2720,6 +2912,89 @@ def fetch_nse_option_chain(symbol: str = "NIFTY", max_budget: float | None = Non
         return None
 
 
+def _compute_dynamic_option_levels(
+    spot: float,
+    strike: float,
+    opt_type: str,
+    ltp: float,
+    sup_strike: float,
+    res_strike: float,
+    tech: dict | None = None,
+    impact_score: int = 0,
+) -> dict:
+    """
+    Calculates dynamic Option SL, T1, T2 & chart-pattern label from real
+    Support/Resistance OI walls, ATR(14), EMA20/50, RSI(14), Volume & moneyness Delta.
+    No hardcoded 25%/50% targets!
+    """
+    is_ce = opt_type.upper() == "CE"
+    spot = max(1.0, float(spot))
+    ltp = max(1.0, float(ltp))
+    atr = float((tech or {}).get("atr14") or (spot * 0.014))
+    ema20 = float((tech or {}).get("ema20") or spot)
+    ema50 = float((tech or {}).get("ema50") or ema20)
+    rsi = float((tech or {}).get("rsi14") or 52.0)
+    vol_r = float((tech or {}).get("vol_ratio") or 1.2)
+    is_vcp = bool((tech or {}).get("is_vcp"))
+
+    # Approximate Option Delta from moneyness
+    dist_pct = ((strike - spot) / spot) if is_ce else ((spot - strike) / spot)
+    if dist_pct <= -0.01:
+        delta = 0.62
+    elif dist_pct <= 0.01:
+        delta = 0.50
+    elif dist_pct <= 0.025:
+        delta = 0.40
+    else:
+        delta = 0.30
+
+    # Distance to real OI Support/Resistance wall
+    if is_ce:
+        oi_room = max(atr * 1.1, (res_strike - spot) if res_strike > spot else atr * 2.2)
+        spot_risk = min(atr * 0.9, max(spot * 0.005, (spot - sup_strike) * 0.45 if sup_strike < spot else atr * 0.7))
+    else:
+        oi_room = max(atr * 1.1, (spot - sup_strike) if (sup_strike > 0 and sup_strike < spot) else atr * 2.2)
+        spot_risk = min(atr * 0.9, max(spot * 0.005, (res_strike - spot) * 0.45 if res_strike > spot else atr * 0.7))
+
+    # Boost room if strong catalyst (85+) or volume breakout
+    cat_mult = 1.35 if abs(impact_score) >= 90 else (1.20 if abs(impact_score) >= 85 else (1.12 if vol_r >= 1.8 else 1.0))
+    t1_spot_move = min(oi_room * 0.60, atr * 1.45 * cat_mult)
+    t2_spot_move = min(oi_room * 1.00, atr * 2.60 * cat_mult)
+
+    # Translate Spot move into Option premium move via Delta (bounded sensibly)
+    sl_move = max(ltp * 0.12, min(ltp * 0.28, spot_risk * delta))
+    t1_move = max(ltp * 0.12, min(ltp * 0.58, t1_spot_move * delta))
+    t2_move = max(t1_move + ltp * 0.12, min(ltp * 1.25, t2_spot_move * delta))
+
+    sl_p = round(max(0.5, ltp - sl_move), 1)
+    t1_p = round(ltp + t1_move, 1)
+    t2_p = round(ltp + t2_move, 1)
+    sl_pct = round(((sl_p - ltp) / ltp) * 100.0)
+    t1_pct = round(((t1_p - ltp) / ltp) * 100.0)
+    t2_pct = round(((t2_p - ltp) / ltp) * 100.0)
+    spot_sl = round(spot - spot_risk if is_ce else spot + spot_risk, 1)
+
+    # Chart / Candle pattern diagnosis
+    if is_vcp and vol_r >= 1.4:
+        pattern = f"VCP Base Breakout + Vol {vol_r:.1f}x"
+    elif is_ce and spot >= ema20 and ema20 >= ema50 and 50 <= rsi <= 68:
+        pattern = f"EMA20 Trend Support Bounce (RSI {rsi:.0f})"
+    elif (not is_ce) and spot <= ema20 and ema20 <= ema50 and 32 <= rsi <= 50:
+        pattern = f"EMA20 Supply Rejection Breakdown (RSI {rsi:.0f})"
+    elif vol_r >= 1.8:
+        pattern = f"Institutional Volume Expansion ({vol_r:.1f}x)"
+    elif abs(impact_score) >= 85:
+        pattern = f"High-Impact Catalyst Momentum ({impact_score:+d})"
+    else:
+        pattern = f"OI S/R Structure Setup (RSI {rsi:.0f})"
+
+    return {
+        "sl_p": sl_p, "t1_p": t1_p, "t2_p": t2_p,
+        "sl_pct": sl_pct, "t1_pct": t1_pct, "t2_pct": t2_pct,
+        "spot_sl": spot_sl, "pattern": pattern, "delta": delta,
+    }
+
+
 def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -> str:
     """
     When a Large/Mid Cap F&O company gets an 85+ (or <= -85) instant alert,
@@ -2742,24 +3017,26 @@ def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -
     lot = oc["lot"]
     lot_cost = pick["cost"]
     spot = oc["spot"]
-    sl_opt = round(ltp * 0.78, 1)
-    spot_sl = round(spot * (0.992 if is_bull else 1.008), 1)
+    tech_c = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
+    lvls = _compute_dynamic_option_levels(spot, pick["strike"], "CE" if is_bull else "PE", ltp, oc["sup_strike"], oc["res_strike"], tech=tech_c, impact_score=impact_score)
+    sl_opt = lvls["sl_p"]
+    spot_sl = lvls["spot_sl"]
     pcr_aligned = (is_bull and oc["pcr"] >= 0.90) or ((not is_bull) and oc["pcr"] <= 1.05)
     high_conf = abs(impact_score) >= 90 and pcr_aligned
 
     if high_conf:
-        t_line = f"🎯 <b>Target (High Conviction):</b> ₹{round(ltp * 1.65, 1):,.1f} (+65%)"
+        t_line = f"🎯 <b>Target (High Conviction):</b> ₹{lvls['t2_p']:,.1f} (+{lvls['t2_pct']}%)"
     else:
-        t_line = f"🎯 <b>Target 1:</b> ₹{round(ltp * 1.30, 1):,.1f} (+30%) | <b>Target 2:</b> ₹{round(ltp * 1.65, 1):,.1f} (+65%)"
+        t_line = f"🎯 <b>Target 1:</b> ₹{lvls['t1_p']:,.1f} (+{lvls['t1_pct']}%) | <b>Target 2:</b> ₹{lvls['t2_p']:,.1f} (+{lvls['t2_pct']}%)"
 
     return (
         f"\n\n⚡ <b>F&O CATALYST SETUP ({sym} • Exp {oc['expiry']})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🔥 <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{spot:,.1f} | <b>PCR:</b> {oc['pcr']}\n"
         f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Live):</b> ₹{lot_cost:,.0f} (Target ₹10K–15K ✅)\n"
-        f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} (-22%) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
+        f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} ({lvls['sl_pct']}%) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
         f"{t_line}\n"
-        f"⏳ <b>Timeframe:</b> Intraday – 2 Days | <i>+20% par SL cost par trail karein.</i>\n"
+        f"📈 <b>Setup:</b> {lvls['pattern']} | <b>⏳</b> Intraday – 2 Days\n"
         f"⚠️ <i>SEBI Warning: Live OI + catalyst setup hai, financial advice nahi.</i>"
     )
 
@@ -2855,15 +3132,17 @@ def build_fno_budget_setup(budget_inr: float, conn: sqlite3.Connection | None = 
     lots = max(1, int(budget_inr // max(1.0, lot_cost)))
     total_qty = lots * oc["lot"]
     total_margin = lots * lot_cost
-    sl_opt = round(ltp * 0.80, 1)
+    tech_b = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
+    lvls_b = _compute_dynamic_option_levels(best["spot"], pick["strike"], "CE" if signal == "BUY_CE" else "PE", ltp, oc["sup_strike"], oc["res_strike"], tech=tech_b)
+    sl_opt = lvls_b["sl_p"]
     max_risk = (ltp - sl_opt) * total_qty
-    spot_sl = round(best["spot"] * (0.994 if signal == "BUY_CE" else 1.006), 1)
+    spot_sl = lvls_b["spot_sl"]
 
     high_conf = best["score"] >= 62.0
     if high_conf:
-        t_line = f"🎯 <b>Target (High Confidence):</b> ₹{round(ltp * 1.50, 1):,.1f} (+50%)"
+        t_line = f"🎯 <b>Target (High Confidence):</b> ₹{lvls_b['t2_p']:,.1f} (+{lvls_b['t2_pct']}%)"
     else:
-        t_line = f"🎯 <b>Target 1:</b> ₹{round(ltp * 1.25, 1):,.1f} (+25%) | <b>Target 2:</b> ₹{round(ltp * 1.50, 1):,.1f} (+50%)"
+        t_line = f"🎯 <b>Target 1:</b> ₹{lvls_b['t1_p']:,.1f} (+{lvls_b['t1_pct']}%) | <b>Target 2:</b> ₹{lvls_b['t2_p']:,.1f} (+{lvls_b['t2_pct']}%)"
 
     return (
         f"🎯 <b>F&O BEST SETUP (Budget: ₹{budget_inr:,.0f})</b>\n"
@@ -2876,7 +3155,7 @@ def build_fno_budget_setup(budget_inr: float, conn: sqlite3.Connection | None = 
         f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} (Max Risk: ₹{max_risk:,.0f}) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
         f"{t_line}\n"
         f"⏳ <b>Timeframe:</b> Intraday – 2 Days | <i>+15–20% par SL Cost par trail karein.</i>\n"
-        f"📝 <b>Logic:</b> {best['reason']}\n\n"
+        f"📈 <b>Pattern:</b> {lvls_b['pattern']}\n📝 <b>Logic:</b> {best['reason']}\n\n"
         f"⚠️ <i>SEBI Warning: Options buying high-risk hai; broker app me exact lot margin verify karke strict SL follow karein.</i>"
     )
 
@@ -2969,15 +3248,44 @@ def fetch_nse_bulk_deals_text() -> str:
     return "\n".join(lines)
 
 
-def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[dict]) -> int:
-    """Scores NSE Bulk/Block deals and sends instant alerts for big institutional deals (abs(score) >= 75)."""
+def _is_deal_today_ist(dt_str: str, today_dt: datetime | None = None) -> bool:
+    """Returns True ONLY if the NSE bulk/block deal date matches today (IST)."""
+    ref = today_dt or datetime.now(IST)
+    s = (dt_str or "").strip()
+    if not s:
+        return False
+    # Handle common NSE formats like '17-Dec-2026', '17-DEC-2026', '17/12/2026', '2026-12-17'
+    for fmt in ("%d-%b-%Y", "%d %b %Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            d = datetime.strptime(s[:11].strip(), fmt)
+            return (d.year, d.month, d.day) == (ref.year, ref.month, ref.day)
+        except Exception:
+            pass
+    # Fallback: check if formatted date substring appears
+    return ref.strftime("%d-%b-%Y").lower() in s.lower() or ref.strftime("%d %b").lower() in s.lower()
+
+
+def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[dict], today_override: datetime | None = None) -> int:
+    """
+    Zero-spam institutional Bulk/Block deal engine:
+    1. Strict Today-only date filter (never alerts yesterday's NSE cache).
+    2. HFT/Jobbing auto-blocker (drops same-party BUY+SELL intraday flips).
+    3. 1 Stock = 1 Grouped Summary Card (merges multiple funds/promoters cleanly).
+    4. First-run silent seed + ₹50 Cr+ (or ₹25 Cr+ top institution) threshold.
+    """
     if not subs:
         return 0
     deals = fetch_nse_bulk_deals_raw()
     if not deals:
         return 0
-    sent = 0
+
+    now_ist = today_override or datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
     now_ts = int(time.time())
+
+    # Step 1: Parse & keep only TODAY's deals
+    party_totals: dict[tuple[str, str], dict] = {}
+    today_deals: list[dict] = []
     for d in deals:
         sym = str(d.get("symbol") or "").strip().upper()
         client_n = str(d.get("clientName") or "Institution").strip()
@@ -2985,34 +3293,119 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
         qty = str(d.get("qty") or "")
         prc = str(d.get("watp") or "")
         sc, val_cr, dt_str = _score_bulk_deal(d)
-        if abs(sc) < 75 or not sym:
+        if not sym or val_cr < 1.0:
             continue
-        deal_key = hashlib.sha256(f"{sym}|{bs}|{client_n}|{qty}|{prc}|{dt_str}".encode()).hexdigest()[:24]
+        if not _is_deal_today_ist(dt_str, now_ist):
+            continue
+        is_buy = "BUY" in bs
+        is_inst = any(k in client_n.lower() for k in INSTITUTIONAL_KEYWORDS)
+        rec = {
+            "sym": sym, "client": client_n, "is_buy": is_buy, "bs": "BUY" if is_buy else "SELL",
+            "qty": qty, "prc": prc, "val_cr": val_cr, "score": sc, "dt_str": dt_str, "is_inst": is_inst,
+            "deal_key": hashlib.sha256(f"{sym}|{bs}|{client_n}|{qty}|{prc}|{dt_str}".encode()).hexdigest()[:24],
+        }
+        today_deals.append(rec)
+        pk = (sym, client_n.upper())
+        pt = party_totals.setdefault(pk, {"buy": 0.0, "sell": 0.0})
+        if is_buy:
+            pt["buy"] += val_cr
+        else:
+            pt["sell"] += val_cr
+
+    if not today_deals:
+        return 0
+
+    # Step 2: Filter out HFT/Jobbing intraday flips (same party both BUY & SELL, net diff < 25%)
+    hft_parties = {
+        pk for pk, pt in party_totals.items()
+        if pt["buy"] > 0 and pt["sell"] > 0 and (abs(pt["buy"] - pt["sell"]) / max(pt["buy"], pt["sell"])) < 0.25
+    }
+
+    # Step 3: Filter unseen deals & group by stock
+    grouped: dict[str, dict] = {}
+    new_keys: list[tuple] = []
+    for rec in today_deals:
+        if (rec["sym"], rec["client"].upper()) in hft_parties:
+            continue
         with DB_LOCK:
-            exists = conn.execute("SELECT 1 FROM bulk_deal_alerts WHERE deal_key = ?", (deal_key,)).fetchone()
-            if exists:
-                continue
+            exists = conn.execute("SELECT 1 FROM bulk_deal_alerts WHERE deal_key = ?", (rec["deal_key"],)).fetchone()
+        if exists:
+            continue
+        new_keys.append((rec["deal_key"], rec["dt_str"], rec["sym"], rec["bs"], rec["val_cr"], rec["score"], rec["client"][:60], now_ts))
+        g = grouped.setdefault(rec["sym"], {
+            "buys": [], "sells": [], "buy_cr": 0.0, "sell_cr": 0.0,
+            "dt_str": rec["dt_str"], "has_inst_buy": False, "has_inst_sell": False, "max_abs_sc": 0, "avg_prc": rec["prc"],
+        })
+        if rec["is_buy"]:
+            g["buys"].append(rec)
+            g["buy_cr"] += rec["val_cr"]
+            if rec["is_inst"]:
+                g["has_inst_buy"] = True
+        else:
+            g["sells"].append(rec)
+            g["sell_cr"] += rec["val_cr"]
+            if rec["is_inst"]:
+                g["has_inst_sell"] = True
+        g["max_abs_sc"] = max(g["max_abs_sc"], abs(rec["score"]))
+
+    if not new_keys:
+        return 0
+
+    # Mark all new deal keys seen atomically so none repeat
+    with DB_LOCK:
+        for row in new_keys:
             conn.execute(
-                "INSERT INTO bulk_deal_alerts (deal_key, trade_date, symbol, buy_sell, value_cr, score, client_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (deal_key, dt_str, sym, bs, val_cr, sc, client_n[:60], now_ts),
+                "INSERT OR IGNORE INTO bulk_deal_alerts (deal_key, trade_date, symbol, buy_sell, value_cr, score, client_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                row,
             )
-            conn.commit()
-        dot = "🟢 INSTITUTIONAL BUY" if sc > 0 else "🔴 INSTITUTIONAL SELL"
-        msg = (
-            f"🏦 <b>INSTANT BULK / BLOCK DEAL ALERT</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"{dot} — <b>{html.escape(sym)}</b>\n"
-            f"📊 <b>Score:</b> {sc:+d}/100 | <b>Value:</b> ₹{val_cr:,.1f} Cr\n"
-            f"💰 <b>Price:</b> ₹{prc} | <b>Qty:</b> {qty}\n"
-            f"🏛️ <b>Party:</b> {html.escape(client_n[:60])}\n"
-            f"🕒 <b>Deal Date/Time:</b> {html.escape(dt_str)}\n\n"
-            f"⚠️ <i>SEBI Warning: Institutional deal alert hai, financial advice nahi.</i>"
-        )
-        eligible = [s for s in subs if not s.get("only_top_picks")]
-        if eligible and broadcast_to_subscribers(conn, eligible, msg) > 0:
+        conn.commit()
+
+    # Step 4: First-run silent seed for today (avoids restart flood)
+    seed_key = f"bulk_deals_seeded:{today_str}"
+    if get_state(conn, seed_key, "0") != "1":
+        set_state(conn, seed_key, "1")
+        return 0
+
+    sent = 0
+    eligible = [s for s in subs if not s.get("only_top_picks")]
+    if not eligible:
+        return 0
+
+    for sym, g in grouped.items():
+        tot_cr = g["buy_cr"] + g["sell_cr"]
+        qualifies = (tot_cr >= 50.0) or ((g["has_inst_buy"] or g["has_inst_sell"]) and tot_cr >= 25.0)
+        if not qualifies:
+            continue
+
+        # Build concise 1-card summary per stock
+        buy_parties = ", ".join(dict.fromkeys(r["client"].title()[:28] for r in sorted(g["buys"], key=lambda x: x["val_cr"], reverse=True)[:3]))
+        sell_parties = ", ".join(dict.fromkeys(r["client"].title()[:28] for r in sorted(g["sells"], key=lambda x: x["val_cr"], reverse=True)[:3]))
+
+        if g["buy_cr"] > 0 and g["sell_cr"] > 0:
+            header_tag = "🟢 INSTITUTIONAL ACCUMULATION" if g["has_inst_buy"] and g["buy_cr"] >= g["sell_cr"] * 0.7 else "⚖️ BIG BLOCK TRANSFER"
+            net_score = int(min(95, g["max_abs_sc"])) if g["buy_cr"] >= g["sell_cr"] * 0.7 else -int(min(90, g["max_abs_sc"]))
+        elif g["buy_cr"] > 0:
+            header_tag = "🟢 INSTITUTIONAL BUY"
+            net_score = int(min(95, g["max_abs_sc"]))
+        else:
+            header_tag = "🔴 INSTITUTIONAL SELL"
+            net_score = -int(min(95, g["max_abs_sc"]))
+
+        lines = [
+            f"🏦 <b>BULK / BLOCK DEAL SUMMARY — {html.escape(sym)}</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"{header_tag} | Score: <b>{net_score:+d}/100</b>",
+            f"🕒 <b>Date:</b> {html.escape(g['dt_str'])} | 💰 <b>Price:</b> ~₹{html.escape(str(g['avg_prc']))}",
+        ]
+        if g["buy_cr"] > 0:
+            lines.append(f"🟢 <b>BUY: ₹{g['buy_cr']:,.1f} Cr</b> ({len(g['buys'])} deals) — <i>{html.escape(buy_parties)}</i>")
+        if g["sell_cr"] > 0:
+            lines.append(f"🔴 <b>SELL: ₹{g['sell_cr']:,.1f} Cr</b> ({len(g['sells'])} deals) — <i>{html.escape(sell_parties)}</i>")
+        lines.append("\n⚠️ <i>SEBI Warning: Institutional deal summary hai, financial advice nahi.</i>")
+
+        if broadcast_to_subscribers(conn, eligible, "\n".join(lines)) > 0:
             sent += 1
     return sent
-
 
 def send_scanners_menu(chat_id: str) -> None:
     msg = (
