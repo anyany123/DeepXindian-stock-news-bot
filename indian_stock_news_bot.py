@@ -413,6 +413,8 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         ("category", "TEXT DEFAULT 'Order / Contract'"),
         ("learned_scored", "INTEGER DEFAULT 0"),
         ("postmortem_done", "INTEGER DEFAULT 0"),
+        ("hours_to_hit", "REAL DEFAULT -1"),
+        ("win_analyzed", "INTEGER DEFAULT 0"),
     ):
         if cname not in ph_cols:
             conn.execute(f"ALTER TABLE stock_picks_history ADD COLUMN {cname} {cdef}")
@@ -496,14 +498,61 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS brain_winning_lessons (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_date TEXT,
+            symbol TEXT,
+            company_name TEXT,
+            category TEXT,
+            pct_change REAL,
+            days_to_hit INTEGER DEFAULT -1,
+            hours_to_hit REAL DEFAULT -1,
+            nifty_pct REAL,
+            rsi_at_check REAL,
+            vol_ratio REAL,
+            ret_5d REAL,
+            win_pattern TEXT,
+            lesson_summary TEXT,
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sector_theme_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_date TEXT,
+            theme_name TEXT,
+            direction TEXT DEFAULT 'BULLISH',
+            stock_count INTEGER DEFAULT 0,
+            avg_move_pct REAL DEFAULT 0,
+            sample_stocks TEXT,
+            catalyst_summary TEXT,
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS circuit_gainer_lessons (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             trade_date TEXT, symbol TEXT, company_name TEXT,
             pct_gain REAL, cap_bucket TEXT, catalyst_category TEXT,
-            reason_summary TEXT, created_at INTEGER
+            reason_summary TEXT, created_at INTEGER,
+            direction TEXT DEFAULT 'UP',
+            move_tier TEXT DEFAULT '10%',
+            theme_tag TEXT DEFAULT ''
         )
         """
     )
+    cg_cols = {r[1] for r in conn.execute("PRAGMA table_info(circuit_gainer_lessons)").fetchall()}
+    for cname, cdef in (
+        ("direction", "TEXT DEFAULT 'UP'"),
+        ("move_tier", "TEXT DEFAULT '10%'"),
+        ("theme_tag", "TEXT DEFAULT ''"),
+    ):
+        if cname not in cg_cols:
+            conn.execute(f"ALTER TABLE circuit_gainer_lessons ADD COLUMN {cname} {cdef}")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS sent_event_fingerprints (
@@ -1648,36 +1697,286 @@ def classify_catalyst_from_text(text: str) -> str:
     return "Corporate Action / Other"
 
 
-def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Connection) -> None:
-    """Runs daily at 4:05 PM IST: learns from Target/SL hits + daily 10-20% upper-circuit gainers."""
+def send_admin_only_text(text: str, reply_markup: dict | None = None) -> None:
+    """Sends deep AI Brain learning summaries & instant outcome cards ONLY to ADMIN_CHAT_IDS."""
+    if not ADMIN_CHAT_IDS:
+        return
+    for admin_id in ADMIN_CHAT_IDS:
+        try:
+            send_telegram_text(admin_id, text, reply_markup=reply_markup)
+        except Exception as exc:
+            logger.warning("Admin-only Telegram send failed (%s): %s", admin_id, exc)
+
+
+_SECTOR_THEME_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "Cyber Security": ("cyber", "cybersecurity", "security software", "antivirus", "quick heal", "quickheal", "tac security", "infosec", "ransomware", "data protection"),
+    "Defence & Aerospace": ("defence", "defense", "aerospace", "missile", "radar", "drone", "hal ", "bel ", "bdl", "mazagon", "cochin shipyard", "data patterns", "paras defence", "solar ind"),
+    "Railway & Metro": ("railway", "rail", "rvnl", "irfc", "ircon", "irctc", "titagarh", "texmaco", "beml", "jupiter wagons", "kavach"),
+    "Solar / Green Energy": ("solar", "renewable", "green energy", "wind power", "ev ", "battery", "waaree", "premier energies", "suzlon", "inox wind", "ireda", "borosil renewables"),
+    "EMS & Electronics": ("ems", "electronics", "semiconductor", "pcb", "dixon", "kaynes", "syrma", "amber", "avalon", "pg electroplast"),
+    "Data Center & AI": ("data center", "data centre", "cloud", "ai infra", "gpu", "anant raj", "e2e networks", "netweb", "aurionpro"),
+    "Pharma & API": ("pharma", "usfda", "api ", "biosimilar", "vaccine", "zydus", "cipla", "lupin", "divis", "laurus", "neuland", "bajaj healthcare", "bajajhcare"),
+    "PSU Bank & NBFC": ("psu bank", "sbi", "pnb", "canara", "bank of baroda", "union bank", "nbfc", "microfinance", "incred", "pfc", "rec "),
+    "Capital Markets": ("brokerage", "amc", "exchange", "bse", "cdsl", "kfin", "cams", "angel one", "motilal", "nuvama", "wealth"),
+    "Chemicals & Agro": ("chemical", "specialty chem", "agrochem", "fertilizer", "fluoro", "deepak nitrite", "navin", "pi ind", "upl", "srf"),
+    "Auto & Ancillary": ("auto ", "ev ", "tyre", "component", "sansera", "uno minda", "samvardhana", "bharat forge", "sona blw"),
+    "Real Estate & Infra": ("realty", "real estate", "housing", "township", "hubtown", "dlf", "godrej prop", "oberoi", "lodha", "macrotech", "prestige", "ncc", "irb"),
+    "Power & Transmission": ("power", "transformer", "transmission", "grid", "ntpc", "tata power", "triveni turbine", "ge vernova", "hitachi energy", "voltamp", "cgl"),
+    "Metals & Mining": ("steel", "aluminium", "copper", "zinc", "mining", "apl apollo", "vedanta", "hindalco", "jindal", "nalco", "nmdc"),
+    "Sugar & Ethanol": ("sugar", "ethanol", "biofuel", "balrampur", "praj", "shree renuka", "triveni eng"),
+    "Hotels & Tourism": ("hotel", "hospitality", "resort", "tourism", "airline", "indigo", "indian hotels", "lemon tree", "chalet"),
+    "Textiles & Apparel": ("textile", "garment", "apparel", "cotton", "spinning", "welspun", "trident", "kpr mill", "gokaldas"),
+    "IT & SaaS": ("it services", "saas", "software", "digital", "tcs", "infosys", "wipro", "persistent", "coforge", "kpit", "tata elxsi"),
+}
+
+
+def classify_sector_theme(text: str, symbol: str = "") -> str:
+    """Maps a stock/headline to an emerging NSE sector or theme bucket."""
+    hay = f" {symbol or ''} {text or ''} ".lower()
+    for theme, kws in _SECTOR_THEME_KEYWORDS.items():
+        if any(k in hay for k in kws):
+            return theme
+    return "Broad Market / Stock-Specific"
+
+
+def _fetch_nifty_pct_today() -> float:
+    try:
+        nr = requests.get(
+            "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=1d&range=5d",
+            headers=HTTP_HEADERS,
+            timeout=6,
+        )
+        if nr.status_code == 200:
+            nres = (nr.json().get("chart", {}).get("result") or [None])[0]
+            if nres:
+                nc = [x for x in (nres.get("indicators", {}).get("quote", [{}])[0].get("close") or []) if x]
+                if len(nc) >= 2:
+                    return ((nc[-1] - nc[-2]) / nc[-2]) * 100.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def _format_elapsed_duration(pick_date_str: str, created_at_ts: int) -> tuple[int, float, str]:
+    """Returns (days_elapsed, hours_elapsed, Hinglish readable label)."""
+    now_ts = int(time.time())
+    if created_at_ts and created_at_ts > 0:
+        hours = max(0.1, round((now_ts - int(created_at_ts)) / 3600.0, 1))
+    else:
+        try:
+            pdt = datetime.strptime((pick_date_str or "")[:10], "%Y-%m-%d").replace(hour=8, minute=50, tzinfo=IST)
+            hours = max(0.1, round((now_ts - int(pdt.timestamp())) / 3600.0, 1))
+        except Exception:
+            hours = 0.0
+    try:
+        today_dt = datetime.strptime(datetime.now(IST).strftime("%Y-%m-%d"), "%Y-%m-%d")
+        p_dt = datetime.strptime((pick_date_str or "")[:10], "%Y-%m-%d")
+        days = max(0, (today_dt - p_dt).days)
+    except Exception:
+        days = int(hours // 24)
+
+    if days == 0 or hours < 24:
+        h_int = int(hours)
+        m_int = int(round((hours - h_int) * 60))
+        lbl = f"{h_int}h {m_int}m (Same Day)" if h_int > 0 else f"{max(1, m_int)} min (Same Day)"
+    else:
+        lbl = f"{days} din ({hours:.0f}h)"
+    return days, hours, lbl
+
+
+def analyze_pick_outcome_and_learn(
+    client: genai.Client | None,
+    conn: sqlite3.Connection,
+    pick_row: tuple,
+    nifty_pct: float | None = None,
+    send_instant_admin: bool = False,
+) -> dict | None:
+    """
+    Deep outcome analyzer for BOTH TARGET_HIT (boost similar calls) and SL_HIT / weak picks (reduce similar calls).
+    pick_row: (id, pick_date, symbol, company_name, status, category, pct_change, reason, created_at, entry_price, target_price, sl_price, last_price)
+    """
+    pid, pdate, sym, cname, st, cat, pct_chg, reason, created_ts, entry_p, tgt_p, sl_p, last_p = pick_row
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    with DB_LOCK:
-        rows = conn.execute(
-            "SELECT id, category, status FROM stock_picks_history WHERE status IN ('TARGET_HIT', 'SL_HIT') AND COALESCE(learned_scored, 0) = 0"
-        ).fetchall()
-    for pid, cat, st in rows:
-        update_catalyst_weight(conn, cat or "Order / Contract", is_win=(st == "TARGET_HIT"), is_loss=(st == "SL_HIT"))
+    now_ts = int(time.time())
+    cat = cat or "Order / Contract"
+    if nifty_pct is None:
+        nifty_pct = _fetch_nifty_pct_today()
+
+    tech = compute_technical_profile(sym) or {}
+    rsi_val = float(tech.get("rsi14") or 50.0)
+    ret_5d = float(tech.get("ret_5d") or 0.0)
+    vol_r = float(tech.get("vol_ratio") or 1.0)
+    days_hit, hours_hit, dur_lbl = _format_elapsed_duration(pdate, int(created_ts or 0))
+    theme = classify_sector_theme(f"{cname} {reason}", sym)
+
+    if st == "TARGET_HIT":
+        # Boost winning catalyst weight so similar high-conviction calls increase
+        update_catalyst_weight(conn, cat, is_win=True)
+        if days_hit <= 1 and vol_r >= 1.5:
+            win_pattern = "fast_volume_breakout"
+            lesson = f"{sym} ({cat} | {theme}) sirf {dur_lbl} me TARGET HIT ({pct_chg:+.1f}%) — strong volume ({vol_r:.1f}x) & clean setup! Aise calls badhane hain."
+        elif rsi_val <= 60.0 and ret_5d <= 6.0:
+            win_pattern = "non_fomo_base_win"
+            lesson = f"{sym} non-FOMO base (RSI {rsi_val:.0f}, 5D {ret_5d:+.1f}%) se {dur_lbl} me TARGET HIT ({pct_chg:+.1f}%) — perfect textbook setup!"
+        else:
+            win_pattern = "strong_catalyst_followthrough"
+            lesson = f"{sym} ({cat}) me buyer follow-through strong raha — {dur_lbl} me TARGET HIT ({pct_chg:+.1f}%, Nifty {nifty_pct:+.1f}%)."
+
+        if client and time.time() >= _GEMINI_COOLDOWN_UNTIL:
+            try:
+                wp = (
+                    f"Indian stock {sym} ({cname}, theme: {theme}) was picked for '{cat}' ({str(reason)[:90]}) "
+                    f"and hit TARGET ({pct_chg:+.1f}%) in {dur_lbl}. Nifty today: {nifty_pct:+.1f}%, RSI14: {rsi_val:.1f}, "
+                    f"5D return: {ret_5d:+.1f}%, Vol ratio: {vol_r:.1f}x. "
+                    "Write 1 crisp Hinglish sentence (max 24 words) explaining why this call was perfect and what pattern to repeat more often."
+                )
+                resp = client.models.generate_content(model=GEMINI_MODEL, contents=wp)
+                txt = (getattr(resp, "text", "") or "").strip()
+                if 15 <= len(txt) <= 210:
+                    lesson = txt.replace("\n", " ")
+            except Exception:
+                pass
+
         with DB_LOCK:
-            conn.execute("UPDATE stock_picks_history SET learned_scored = 1 WHERE id = ?", (pid,))
+            conn.execute(
+                """
+                INSERT INTO brain_winning_lessons
+                (trade_date, symbol, company_name, category, pct_change, days_to_hit, hours_to_hit,
+                 nifty_pct, rsi_at_check, vol_ratio, ret_5d, win_pattern, lesson_summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (today_str, sym, cname, cat, pct_chg, days_hit, hours_hit, nifty_pct, rsi_val, vol_r, ret_5d, win_pattern, lesson[:240], now_ts),
+            )
+            conn.execute(
+                "UPDATE stock_picks_history SET learned_scored = 1, win_analyzed = 1, days_to_hit = ?, hours_to_hit = ? WHERE id = ?",
+                (days_hit, hours_hit, pid),
+            )
             conn.commit()
 
-    try:
-        r = requests.get(
-            "https://news.google.com/rss/search?q=(upper+circuit+OR+jumps+10%+OR+surges+15%+OR+surges+20%)+NSE+OR+BSE+when:1d&hl=en-IN&gl=IN&ceid=IN:en",
-            headers=HTTP_HEADERS,
-            timeout=8,
-        )
-        if r.status_code == 200:
-            now_ts = int(time.time())
-            for e in feedparser.parse(r.content).entries[:6]:
+        result = {
+            "symbol": sym, "company_name": cname, "status": st, "category": cat, "theme": theme,
+            "pct_change": pct_chg, "duration": dur_lbl, "days": days_hit, "hours": hours_hit,
+            "rule": win_pattern, "lesson": lesson,
+        }
+        if send_instant_admin:
+            send_admin_only_text(
+                f"🧠 <b>AI BRAIN INSTANT LEARNING — 🎯 TARGET HIT</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📈 <b>{html.escape(sym)}</b> ({html.escape(str(cname)[:28])})\n"
+                f"• <b>Category / Theme:</b> {html.escape(cat)} | {html.escape(theme)}\n"
+                f"• <b>Result:</b> <b>{pct_chg:+.1f}%</b> | Time Taken: <b>{dur_lbl}</b>\n"
+                f"• <b>Stats:</b> RSI {rsi_val:.0f} | Vol {vol_r:.1f}x | 5D {ret_5d:+.1f}% | Nifty {nifty_pct:+.1f}%\n"
+                f"• <b>Kya Sikha:</b> {html.escape(lesson)}\n\n"
+                f"✅ <i>Action: Is pattern (<b>{win_pattern}</b>) aur catalyst weight ko BOOST kiya gaya hai taaki aise calls badhein!</i>"
+            )
+        return result
+
+    else:
+        # SL_HIT or flat/weak call — analyze failure & tighten rules
+        if st == "SL_HIT":
+            update_catalyst_weight(conn, cat, is_loss=True)
+
+        if nifty_pct <= -0.8:
+            avoid_rule = "avoid_weak_nifty"
+            lesson = f"Nifty {nifty_pct:+.1f}% weak hone par {sym} ({cat}) me follow-through fail hua ({pct_chg:+.1f}%, {dur_lbl})."
+        elif rsi_val >= 63.0:
+            avoid_rule = "avoid_high_rsi"
+            lesson = f"{sym} RSI {rsi_val:.0f} (overbought) par entry ke baad profit booking aayi ({pct_chg:+.1f}%, {dur_lbl})."
+        elif ret_5d >= 7.0:
+            avoid_rule = "avoid_post_runup_news"
+            lesson = f"{sym} news se pehle +{ret_5d:.1f}% chal chuka tha — Sell-on-News trap ({pct_chg:+.1f}%, {dur_lbl})."
+        elif vol_r < 1.1:
+            avoid_rule = "avoid_low_volume"
+            lesson = f"{sym} me volume confirmation ({vol_r:.1f}x) weak hone se breakout sustain nahi hua ({pct_chg:+.1f}%, {dur_lbl})."
+        else:
+            avoid_rule = "tighten_catalyst"
+            lesson = f"{sym} ({cat}) me buyer follow-through nahi aaya ({pct_chg:+.1f}%, {dur_lbl}, Nifty {nifty_pct:+.1f}%)."
+
+        if client and time.time() >= _GEMINI_COOLDOWN_UNTIL:
+            try:
+                pm_prompt = (
+                    f"Indian stock {sym} ({cname}, theme: {theme}) was picked for '{cat}' ({str(reason)[:90]}) "
+                    f"but outcome was {st} ({pct_chg:+.1f}%) in {dur_lbl}. Nifty today: {nifty_pct:+.1f}%, "
+                    f"RSI14: {rsi_val:.1f}, 5D return: {ret_5d:+.1f}%, Vol ratio: {vol_r:.1f}x. "
+                    "Write 1 crisp Hinglish sentence (max 24 words) explaining why it failed so the bot avoids this SL trap next time."
+                )
+                resp = client.models.generate_content(model=GEMINI_MODEL, contents=pm_prompt)
+                txt = (getattr(resp, "text", "") or "").strip()
+                if 15 <= len(txt) <= 210:
+                    lesson = txt.replace("\n", " ")
+            except Exception:
+                pass
+
+        with DB_LOCK:
+            conn.execute(
+                """
+                INSERT INTO brain_postmortem_lessons
+                (trade_date, symbol, company_name, outcome, category, pct_change, nifty_pct, rsi_at_check, avoid_rule, lesson_summary, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (today_str, sym, cname, st, cat, pct_chg, nifty_pct, rsi_val, avoid_rule, f"[{dur_lbl}] {lesson}"[:240], now_ts),
+            )
+            conn.execute(
+                "UPDATE stock_picks_history SET postmortem_done = 1, learned_scored = CASE WHEN ? = 'SL_HIT' THEN 1 ELSE COALESCE(learned_scored, 0) END, days_to_hit = CASE WHEN ? = 'SL_HIT' THEN ? ELSE days_to_hit END, hours_to_hit = CASE WHEN ? = 'SL_HIT' THEN ? ELSE hours_to_hit END WHERE id = ?",
+                (st, st, days_hit, st, hours_hit, pid),
+            )
+            conn.commit()
+
+        result = {
+            "symbol": sym, "company_name": cname, "status": st, "category": cat, "theme": theme,
+            "pct_change": pct_chg, "duration": dur_lbl, "days": days_hit, "hours": hours_hit,
+            "rule": avoid_rule, "lesson": lesson,
+        }
+        if send_instant_admin and st == "SL_HIT":
+            send_admin_only_text(
+                f"🧠 <b>AI BRAIN INSTANT LEARNING — 🛑 SL HIT</b>\n"
+                f"━━━━━━━━━━━━━━━━━━\n"
+                f"📉 <b>{html.escape(sym)}</b> ({html.escape(str(cname)[:28])})\n"
+                f"• <b>Category / Theme:</b> {html.escape(cat)} | {html.escape(theme)}\n"
+                f"• <b>Result:</b> <b>{pct_chg:+.1f}%</b> | Time Taken: <b>{dur_lbl}</b>\n"
+                f"• <b>Stats:</b> RSI {rsi_val:.0f} | Vol {vol_r:.1f}x | 5D {ret_5d:+.1f}% | Nifty {nifty_pct:+.1f}%\n"
+                f"• <b>Kyu Fail Hua:</b> {html.escape(lesson)}\n\n"
+                f"🛡️ <i>Action: Avoid rule <b>{avoid_rule}</b> record hua — agli baar aise risky setups filter/kam kiye jayenge!</i>"
+            )
+        return result
+
+
+def _scan_big_movers_rss(conn: sqlite3.Connection, today_str: str) -> tuple[list[dict], list[dict]]:
+    """Scans daily 10% / 15% / 20% UP and DOWN movers from Indian market RSS feeds & tags themes."""
+    up_movers: list[dict] = []
+    down_movers: list[dict] = []
+    now_ts = int(time.time())
+    queries = [
+        ("UP", "https://news.google.com/rss/search?q=(upper+circuit+OR+surges+10%+OR+jumps+15%+OR+rallies+20%+OR+zooms+12%)+NSE+OR+BSE+when:1d&hl=en-IN&gl=IN&ceid=IN:en"),
+        ("DOWN", "https://news.google.com/rss/search?q=(lower+circuit+OR+falls+10%+OR+plunges+15%+OR+drops+20%+OR+crashes+10%+OR+tumbles+12%)+NSE+OR+BSE+when:1d&hl=en-IN&gl=IN&ceid=IN:en"),
+    ]
+    seen_hl: set[str] = set()
+    for direction, url in queries:
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=8)
+            if r.status_code != 200:
+                continue
+            for e in feedparser.parse(r.content).entries[:8]:
                 hl = (e.get("title") or "").strip()
                 if not hl:
                     continue
-                cat = classify_catalyst_from_text(hl)
+                hl_short = hl.split(" - ")[0].strip()
+                if hl_short.lower() in seen_hl:
+                    continue
+                seen_hl.add(hl_short.lower())
                 m_pct = re.search(r"(\d{1,2}(?:\.\d+)?)\s*%", hl)
-                pct_g = float(m_pct.group(1)) if m_pct else 10.0
-                sym = re.sub(r"[^A-Za-z0-9]", "", hl.split()[0])[:12].upper()
-                update_catalyst_weight(conn, cat, is_circuit=True)
+                pct_val = float(m_pct.group(1)) if m_pct else 10.0
+                if pct_val >= 19.0:
+                    tier = "20%"
+                elif pct_val >= 14.0:
+                    tier = "15%"
+                else:
+                    tier = "10%"
+                sym_raw = re.sub(r"[^A-Za-z0-9]", "", hl_short.split()[0])[:14].upper()
+                cat = classify_catalyst_from_text(hl)
+                theme = classify_sector_theme(hl, sym_raw)
+                if direction == "UP":
+                    update_catalyst_weight(conn, cat, is_circuit=True)
                 with DB_LOCK:
                     exists = conn.execute(
                         "SELECT 1 FROM circuit_gainer_lessons WHERE trade_date = ? AND reason_summary = ?",
@@ -1685,100 +1984,201 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
                     ).fetchone()
                     if not exists:
                         conn.execute(
-                            "INSERT INTO circuit_gainer_lessons (trade_date, symbol, company_name, pct_gain, cap_bucket, catalyst_category, reason_summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            (today_str, sym, hl.split(" - ")[0][:40], pct_g, "All Cap", cat, hl[:180], now_ts),
+                            """
+                            INSERT INTO circuit_gainer_lessons
+                            (trade_date, symbol, company_name, pct_gain, cap_bucket, catalyst_category, reason_summary, created_at, direction, move_tier, theme_tag)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (today_str, sym_raw, hl_short[:45], pct_val if direction == "UP" else -pct_val, "All Cap", cat, hl[:180], now_ts, direction, tier, theme),
                         )
                         conn.commit()
-    except Exception as exc:
-        logger.warning("Self-learning circuit scan error: %s", exc)
+                rec = {"symbol": sym_raw, "title": hl_short[:68], "pct": pct_val, "tier": tier, "category": cat, "theme": theme, "direction": direction}
+                if direction == "UP":
+                    up_movers.append(rec)
+                else:
+                    down_movers.append(rec)
+        except Exception as exc:
+            logger.warning("Big movers scan error (%s): %s", direction, exc)
+    return up_movers[:5], down_movers[:5]
 
-    # Post-Mortem Self-Learning: diagnose WHY SL_HIT or missed/flat morning picks failed
+
+def _detect_sector_theme_boosts(conn: sqlite3.Connection, today_str: str) -> list[dict]:
+    """Detects sector/category momentum clusters (>=2 big movers in same theme within 7 days)."""
+    cutoff = int(time.time()) - (7 * 86400)
+    with DB_LOCK:
+        rows = conn.execute(
+            """
+            SELECT symbol, company_name, COALESCE(pct_gain, 10), COALESCE(direction, 'UP'),
+                   COALESCE(theme_tag, ''), COALESCE(catalyst_category, '')
+            FROM circuit_gainer_lessons
+            WHERE created_at >= ? AND COALESCE(theme_tag, '') != '' AND theme_tag != 'Broad Market / Stock-Specific'
+            """,
+            (cutoff,),
+        ).fetchall()
+    buckets: dict[tuple[str, str], list[tuple]] = {}
+    for r in rows:
+        theme = r[4]
+        direction = "BULLISH" if r[3] == "UP" else "BEARISH"
+        buckets.setdefault((theme, direction), []).append(r)
+
+    signals: list[dict] = []
+    now_ts = int(time.time())
+    for (theme, direction), items in sorted(buckets.items(), key=lambda kv: len(kv[1]), reverse=True):
+        if len(items) < 2:
+            continue
+        avg_move = sum(abs(float(x[2] or 10.0)) for x in items) / len(items)
+        samples = ", ".join(dict.fromkeys([str(x[0]) for x in items if x[0]]))[:80]
+        top_cat = items[0][5] or "Sector Momentum"
+        summary = f"{len(items)} {direction.lower()} big moves in 7d (avg {avg_move:.1f}%) — trigger: {top_cat}"
+        with DB_LOCK:
+            exists = conn.execute(
+                "SELECT 1 FROM sector_theme_signals WHERE trade_date = ? AND theme_name = ? AND direction = ?",
+                (today_str, theme, direction),
+            ).fetchone()
+            if not exists:
+                conn.execute(
+                    """
+                    INSERT INTO sector_theme_signals
+                    (trade_date, theme_name, direction, stock_count, avg_move_pct, sample_stocks, catalyst_summary, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (today_str, theme, direction, len(items), round(avg_move, 1), samples, summary[:180], now_ts),
+                )
+                conn.commit()
+        signals.append({
+            "theme": theme, "direction": direction, "count": len(items),
+            "avg_move": round(avg_move, 1), "samples": samples, "summary": summary,
+        })
+    return signals[:4]
+
+
+def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Connection, send_admin_summary: bool = True) -> None:
+    """Runs daily at 4:05 PM IST: deep Target/SL learning, 10-20% UP/DOWN movers, theme boosts & admin-only summary."""
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    nifty_pct = _fetch_nifty_pct_today()
+    win_insights: list[dict] = []
+    loss_insights: list[dict] = []
+
+    # 1. Deep Winning Analysis for newly hit TARGET_HIT picks
     try:
-        nifty_pct = 0.0
-        try:
-            nr = requests.get(
-                "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=1d&range=5d",
-                headers=HTTP_HEADERS,
-                timeout=6,
-            )
-            if nr.status_code == 200:
-                nres = (nr.json().get("chart", {}).get("result") or [None])[0]
-                if nres:
-                    nc = [x for x in (nres.get("indicators", {}).get("quote", [{}])[0].get("close") or []) if x]
-                    if len(nc) >= 2:
-                        nifty_pct = ((nc[-1] - nc[-2]) / nc[-2]) * 100.0
-        except Exception:
-            pass
+        with DB_LOCK:
+            win_rows = conn.execute(
+                """
+                SELECT id, pick_date, symbol, company_name, status, COALESCE(category, 'Order / Contract'),
+                       COALESCE(pct_change, 0), COALESCE(reason, ''), COALESCE(created_at, 0),
+                       COALESCE(entry_price, 0), COALESCE(target_price, 0), COALESCE(sl_price, 0), COALESCE(last_price, 0)
+                FROM stock_picks_history
+                WHERE status = 'TARGET_HIT' AND COALESCE(win_analyzed, 0) = 0
+                ORDER BY id DESC LIMIT 10
+                """
+            ).fetchall()
+        for r in win_rows:
+            res = analyze_pick_outcome_and_learn(client, conn, r, nifty_pct=nifty_pct, send_instant_admin=False)
+            if res:
+                win_insights.append(res)
+    except Exception as exc:
+        logger.warning("Target-hit self-learning error: %s", exc)
 
+    # 2. Deep Post-Mortem for SL_HIT and weak/flat today picks
+    try:
         with DB_LOCK:
             missed_rows = conn.execute(
                 """
                 SELECT id, pick_date, symbol, company_name, status, COALESCE(category, 'Order / Contract'),
-                       COALESCE(pct_change, 0), COALESCE(reason, '')
+                       COALESCE(pct_change, 0), COALESCE(reason, ''), COALESCE(created_at, 0),
+                       COALESCE(entry_price, 0), COALESCE(target_price, 0), COALESCE(sl_price, 0), COALESCE(last_price, 0)
                 FROM stock_picks_history
                 WHERE COALESCE(postmortem_done, 0) = 0
                   AND (
                       status = 'SL_HIT'
                       OR (pick_date = ? AND status IN ('OPEN', 'NEAR_SL') AND COALESCE(pct_change, 0) < 1.0)
                   )
-                ORDER BY id DESC LIMIT 6
+                ORDER BY id DESC LIMIT 8
                 """,
                 (today_str,),
             ).fetchall()
-
-        if missed_rows:
-            now_ts = int(time.time())
-            for pid, pdate, sym, cname, st, cat, pct_chg, reason in missed_rows:
-                tech = compute_technical_profile(sym) or {}
-                rsi_val = float(tech.get("rsi14") or 50.0)
-                ret_5d = float(tech.get("ret_5d") or 0.0)
-                vol_r = float(tech.get("vol_ratio") or 1.0)
-
-                if nifty_pct <= -0.8:
-                    avoid_rule = "avoid_weak_nifty"
-                    lesson = f"Nifty {nifty_pct:+.1f}% weak hone par {sym} ({cat}) me follow-through fail hua ({pct_chg:+.1f}%)."
-                elif rsi_val >= 63.0:
-                    avoid_rule = "avoid_high_rsi"
-                    lesson = f"{sym} RSI {rsi_val:.0f} (overbought zone) par entry ke baad profit booking aayi ({pct_chg:+.1f}%)."
-                elif ret_5d >= 7.0:
-                    avoid_rule = "avoid_post_runup_news"
-                    lesson = f"{sym} news se pehle +{ret_5d:.1f}% chal chuka tha — Sell-on-News trap ({pct_chg:+.1f}%)."
-                elif vol_r < 1.1:
-                    avoid_rule = "avoid_low_volume"
-                    lesson = f"{sym} me volume confirmation ({vol_r:.1f}x) weak hone se breakout sustain nahi hua ({pct_chg:+.1f}%)."
-                else:
-                    avoid_rule = "tighten_catalyst"
-                    lesson = f"{sym} ({cat}) news par buyer follow-through nahi aaya ({pct_chg:+.1f}%, Nifty {nifty_pct:+.1f}%)."
-
-                # Optional Gemini enrichment for deeper context when quota is healthy
-                if client and time.time() >= _GEMINI_COOLDOWN_UNTIL:
-                    try:
-                        pm_prompt = (
-                            f"Indian stock {sym} ({cname}) was picked for '{cat}' ({reason[:90]}) but outcome was {st} ({pct_chg:+.1f}%). "
-                            f"Nifty today: {nifty_pct:+.1f}%, RSI14: {rsi_val:.1f}, 5D return: {ret_5d:+.1f}%, Vol ratio: {vol_r:.1f}x. "
-                            "Write 1 crisp Hinglish sentence (max 22 words) explaining why it failed so the bot avoids this trap next time."
-                        )
-                        model_name = GEMINI_MODEL
-                        resp = client.models.generate_content(model=model_name, contents=pm_prompt)
-                        txt = (getattr(resp, "text", "") or "").strip()
-                        if 15 <= len(txt) <= 180:
-                            lesson = txt.replace("\n", " ")
-                    except Exception:
-                        pass
-
-                with DB_LOCK:
-                    conn.execute(
-                        """
-                        INSERT INTO brain_postmortem_lessons
-                        (trade_date, symbol, company_name, outcome, category, pct_change, nifty_pct, rsi_at_check, avoid_rule, lesson_summary, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (today_str, sym, cname, st, cat, pct_chg, nifty_pct, rsi_val, avoid_rule, lesson[:200], now_ts),
-                    )
-                    conn.execute("UPDATE stock_picks_history SET postmortem_done = 1 WHERE id = ?", (pid,))
-                    conn.commit()
+        for r in missed_rows:
+            res = analyze_pick_outcome_and_learn(client, conn, r, nifty_pct=nifty_pct, send_instant_admin=False)
+            if res:
+                loss_insights.append(res)
     except Exception as exc:
         logger.warning("Post-mortem self-learning error: %s", exc)
+
+    # 3. Any older TARGET/SL rows scored check
+    with DB_LOCK:
+        unscored = conn.execute(
+            "SELECT id, category, status FROM stock_picks_history WHERE status IN ('TARGET_HIT', 'SL_HIT') AND COALESCE(learned_scored, 0) = 0"
+        ).fetchall()
+    for pid, cat, st in unscored:
+        update_catalyst_weight(conn, cat or "Order / Contract", is_win=(st == "TARGET_HIT"), is_loss=(st == "SL_HIT"))
+        with DB_LOCK:
+            conn.execute("UPDATE stock_picks_history SET learned_scored = 1 WHERE id = ?", (pid,))
+            conn.commit()
+
+    # 4. Daily 10% / 15% / 20% UP & DOWN movers
+    up_movers, down_movers = _scan_big_movers_rss(conn, today_str)
+
+    # 5. Emerging Sector / Theme Boost Signal Detection (e.g. Cyber Security, Defence, Railway)
+    theme_signals = _detect_sector_theme_boosts(conn, today_str)
+
+    # 6. Admin-Only Deep Summary Card
+    if send_admin_summary:
+        with DB_LOCK:
+            top_wts = conn.execute(
+                "SELECT category, wins, losses, weight FROM catalyst_learning_weights ORDER BY weight DESC LIMIT 3"
+            ).fetchall()
+        wt_lines = [f"• <b>{html.escape(c)}</b>: {wt:.2f}x ({w}W/{l}L)" for c, w, l, wt in top_wts]
+
+        parts = [
+            f"🧠 <b>DEEPX AI BRAIN — ADMIN DAILY LEARNING ({fmt_short_date(today_str)})</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"📊 <b>Market Mood (Nifty):</b> {nifty_pct:+.2f}% | <i>Sirf aapko (Admin) bheja gaya hai</i>",
+        ]
+
+        if win_insights:
+            w_txt = "\n".join(
+                f"• <b>{html.escape(x['symbol'])}</b> (+{x['pct_change']:.1f}% in <b>{x['duration']}</b>) — {html.escape(x['lesson'][:140])}"
+                for x in win_insights[:4]
+            )
+            parts.append(f"\n🎯 <b>Target Hit — Perfect Calls (Aise Calls Badhenge):</b>\n{w_txt}")
+        else:
+            parts.append("\n🎯 <b>Target Hit:</b> Aaj koi naya pick target close nahi hua (open picks hit hote hi instant learning card milega).")
+
+        if loss_insights:
+            l_txt = "\n".join(
+                f"• <b>{html.escape(x['symbol'])}</b> [{x['status']}] ({x['pct_change']:+.1f}%, {x['duration']}) — {html.escape(x['lesson'][:140])}"
+                for x in loss_insights[:4]
+            )
+            parts.append(f"\n🛑 <b>SL / Weak Calls (Kyu Fail Hue — Filter Tight):</b>\n{l_txt}")
+        else:
+            parts.append("\n🛑 <b>SL / Weak Calls:</b> Aaj koi naya SL hit nahi hua.")
+
+        if up_movers:
+            u_txt = "\n".join(
+                f"• <b>[{m['tier']}]</b> {html.escape(m['title'])} <i>({html.escape(m['theme'])})</i>"
+                for m in up_movers[:4]
+            )
+            parts.append(f"\n🚀 <b>10–20% Upside Movers & Reason:</b>\n{u_txt}")
+
+        if down_movers:
+            d_txt = "\n".join(
+                f"• <b>[-{m['tier']}]</b> {html.escape(m['title'])} <i>({html.escape(m['theme'])})</i>"
+                for m in down_movers[:4]
+            )
+            parts.append(f"\n🔻 <b>10–20% Downside Movers & Reason:</b>\n{d_txt}")
+
+        if theme_signals:
+            t_txt = "\n".join(
+                f"• {'🔥' if s['direction'] == 'BULLISH' else '⚠️'} <b>{html.escape(s['theme'])}</b> ({s['direction']}): {s['count']} movers (avg {s['avg_move']:.1f}%) — {html.escape(s['samples'])}"
+                for s in theme_signals[:3]
+            )
+            parts.append(f"\n🔥 <b>Category / Sector Boost Signal (Watch Closely!):</b>\n{t_txt}")
+
+        if wt_lines:
+            parts.append("\n⚖️ <b>Top Boosted Catalysts Right Now:</b>\n" + "\n".join(wt_lines))
+
+        parts.append("\n💡 <i>Open picks jab bhi Target ya SL hit karenge, usi waqt unka time-taken + deep analysis card aapko instant aayega. Full view: /brain</i>")
+        send_admin_only_text("\n".join(parts))
 
 
 def run_5yr_historical_backtest(conn: sqlite3.Connection, chat_id: str | None = None) -> str:
@@ -1897,6 +2297,8 @@ def send_ai_brain_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
         w_rows = conn.execute("SELECT category, wins, losses, circuit_hits, weight FROM catalyst_learning_weights ORDER BY weight DESC").fetchall()
         c_rows = conn.execute("SELECT trade_date, catalyst_category, pct_gain, reason_summary FROM circuit_gainer_lessons ORDER BY created_at DESC LIMIT 5").fetchall()
         pm_rows = conn.execute("SELECT trade_date, symbol, outcome, lesson_summary FROM brain_postmortem_lessons ORDER BY created_at DESC LIMIT 4").fetchall()
+        win_rows = conn.execute("SELECT trade_date, symbol, pct_change, days_to_hit, hours_to_hit, lesson_summary FROM brain_winning_lessons ORDER BY created_at DESC LIMIT 4").fetchall()
+        th_rows = conn.execute("SELECT trade_date, theme_name, direction, stock_count, avg_move_pct, sample_stocks FROM sector_theme_signals ORDER BY created_at DESC LIMIT 4").fetchall()
     w_lines = []
     for cat, w, l, ch, wt in w_rows:
         wr = (w / max(1, w + l)) * 100.0
@@ -1910,13 +2312,23 @@ def send_ai_brain_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
         f"• [{fmt_short_date(d)}] <b>{html.escape(sym)}</b> ({html.escape(out)}): {html.escape(ls[:110])}"
         for d, sym, out, ls in pm_rows
     ] or ["• Aaj shaam 4:05 PM IST par missed/SL picks ka auto post-mortem record hoga."]
+    win_lines = [
+        f"• [{fmt_short_date(d)}] <b>{html.escape(sym)}</b> (+{pc:.1f}% | {dh if dh >= 0 else 0}d): {html.escape(ls[:105])}"
+        for d, sym, pc, dh, _hh, ls in win_rows
+    ] or ["• Target hit hote hi winning pattern & time-to-hit yahan record hoga."]
+    th_lines = [
+        f"• {'🔥' if dr == 'BULLISH' else '⚠️'} <b>{html.escape(tn)}</b> ({dr}): {sc} movers (avg {am:.1f}%) — {html.escape(str(ss)[:45])}"
+        for _d, tn, dr, sc, am, ss in th_rows
+    ] or ["• Jab ek hi sector me 2+ big movers aayenge, boost signal yahan dikhega."]
     msg = (
         "🧠 <b>DEEPX SELF-LEARNING AI BRAIN</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "<b>🔬 5-Year NSE Backtest Calibration:</b>\n" + bt_sum +
+        "\n\n<b>🎯 Winning Patterns (Target Hits):</b>\n" + "\n".join(win_lines) +
+        "\n\n<b>🔥 Sector / Theme Boost Signals:</b>\n" + "\n".join(th_lines) +
         "\n\n<b>🩺 Post-Mortem Lessons (Missed / SL Picks):</b>\n" + "\n".join(pm_lines) +
         "\n\n<b>📊 Live Catalyst Weights:</b>\n" + "\n".join(w_lines) +
-        "\n\n<b>🚀 Recent Circuit-Gainer Lessons:</b>\n" + "\n".join(c_lines)
+        "\n\n<b>🚀 Recent 10–20% Movers (UP/DOWN):</b>\n" + "\n".join(c_lines)
     )
     kb = {"inline_keyboard": [[{"text": "🔬 Run 5-Year NSE Backtest Now", "callback_data": "scan:backtest5y"}], [{"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
     send_telegram_text(chat_id, msg, reply_markup=kb)
@@ -1949,7 +2361,7 @@ def status_badge(status: str) -> str:
     }.get(status, "🟢 Open")
 
 
-def refresh_open_picks_performance(conn: sqlite3.Connection) -> None:
+def refresh_open_picks_performance(conn: sqlite3.Connection, client: genai.Client | None = None, notify_admin_on_exit: bool = False) -> None:
     """Parallel live tracker: records exact peak_price, peak_pct, peak_date, hit_date & days_to_hit."""
     cutoff = int(time.time()) - (35 * 86400)
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -1958,7 +2370,8 @@ def refresh_open_picks_performance(conn: sqlite3.Connection) -> None:
         rows = conn.execute(
             """
             SELECT id, pick_date, symbol, entry_price, target_price, sl_price, status,
-                   COALESCE(day_high_pct, 0), COALESCE(peak_price, 0), COALESCE(peak_pct, 0), COALESCE(peak_date, '')
+                   COALESCE(day_high_pct, 0), COALESCE(peak_price, 0), COALESCE(peak_pct, 0), COALESCE(peak_date, ''),
+                   COALESCE(company_name, symbol), COALESCE(category, 'Order / Contract'), COALESCE(reason, ''), COALESCE(created_at, 0)
             FROM stock_picks_history
             WHERE created_at >= ? AND status NOT IN ('TARGET_HIT', 'SL_HIT')
             """,
@@ -1975,7 +2388,8 @@ def refresh_open_picks_performance(conn: sqlite3.Connection) -> None:
     with ThreadPoolExecutor(max_workers=6) as ex:
         results = list(ex.map(_fetch_row, rows))
 
-    for (pid, pdate, sym, entry, tgt, sl, _st, old_day_high, old_peak_p, old_peak_pct, old_peak_dt), q in results:
+    newly_exited: list[tuple] = []
+    for (pid, pdate, sym, entry, tgt, sl, _st, old_day_high, old_peak_p, old_peak_pct, old_peak_dt, cname, cat, reason, created_ts), q in results:
         if not q or entry <= 0:
             continue
         cur_p = float(q["price"])
@@ -2003,17 +2417,32 @@ def refresh_open_picks_performance(conn: sqlite3.Connection) -> None:
             except Exception:
                 days_hit = 0
 
+        hours_hit = -1.0
+        if new_st in ("TARGET_HIT", "SL_HIT"):
+            days_hit, hours_hit, _ = _format_elapsed_duration(pdate, int(created_ts or 0))
+            newly_exited.append((pid, pdate, sym, cname, new_st, cat, pct, reason, created_ts, entry, tgt, sl, cur_p))
+
         with DB_LOCK:
             conn.execute(
                 """
                 UPDATE stock_picks_history
                 SET status = ?, last_price = ?, pct_change = ?, day_high_pct = ?,
-                    peak_price = ?, peak_pct = ?, peak_date = ?, hit_date = ?, days_to_hit = ?
+                    peak_price = ?, peak_pct = ?, peak_date = ?, hit_date = ?, days_to_hit = ?, hours_to_hit = ?
                 WHERE id = ?
                 """,
-                (new_st, cur_p, pct, new_day_high, best_price, best_pct, best_date, hit_dt, days_hit, pid),
+                (new_st, cur_p, pct, new_day_high, best_price, best_pct, best_date, hit_dt, days_hit, hours_hit, pid),
             )
             conn.commit()
+
+    if notify_admin_on_exit and newly_exited:
+        def _run_exit_learn(items: list[tuple]) -> None:
+            npct = _fetch_nifty_pct_today()
+            for row_item in items:
+                try:
+                    analyze_pick_outcome_and_learn(client, conn, row_item, nifty_pct=npct, send_instant_admin=True)
+                except Exception as exc:
+                    logger.warning("Instant exit learning error (%s): %s", row_item[2], exc)
+        threading.Thread(target=_run_exit_learn, args=(newly_exited,), daemon=True).start()
 
 
 def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) -> list[dict]:
@@ -2055,6 +2484,19 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
                 (cutoff_14d,),
             ).fetchall()
         )
+        cutoff_30d = int(time.time()) - (30 * 86400)
+        win_counts = dict(
+            conn.execute(
+                "SELECT win_pattern, COUNT(*) FROM brain_winning_lessons WHERE created_at >= ? GROUP BY win_pattern",
+                (cutoff_30d,),
+            ).fetchall()
+        )
+        th_rows_live = conn.execute(
+            "SELECT theme_name, direction FROM sector_theme_signals WHERE created_at >= ?",
+            (cutoff_7d,),
+        ).fetchall()
+        hot_bullish_themes = {r[0] for r in th_rows_live if r[1] == "BULLISH"}
+        hot_bearish_themes = {r[0] for r in th_rows_live if r[1] == "BEARISH"}
         news_rows = conn.execute(
             """
             SELECT company_name, ticker, market_cap, category, score, summary_hinglish
@@ -2123,6 +2565,19 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
             bonus += 8.0
         if tech["cmp"] >= tech["ema50"]:
             bonus += 6.0
+        # Light AI Brain edge (capped, non-overfitting): hot themes, proven winning patterns & low-vol penalty
+        cand_theme = classify_sector_theme(f"{c['company_name']} {c['reason']}", c["symbol"])
+        if cand_theme in hot_bullish_themes:
+            bonus += 10.0
+            reason = f"🔥 Hot Theme: {cand_theme} • {reason}"
+        elif cand_theme in hot_bearish_themes:
+            bonus -= 10.0
+        if win_counts.get("fast_volume_breakout", 0) >= 1 and tech["vol_ratio"] >= 1.5:
+            bonus += 6.0
+        if win_counts.get("non_fomo_base_win", 0) >= 1 and tech["rsi14"] <= 60.0 and tech["ret_5d"] <= 6.0:
+            bonus += 6.0
+        if pm_counts.get("avoid_low_volume", 0) >= 2 and tech["vol_ratio"] < 1.1:
+            bonus -= 8.0
         fig_tag = f"RSI {tech['rsi14']} • Vol {tech['vol_ratio']}x • Qual {f_score}/100"
         if fund.get("roe"):
             fig_tag += f" • ROE {fund['roe']}"
@@ -4008,6 +4463,18 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                 f"🏖️ <b>Market Off — Happy Holiday! ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n💡 {MARKET_FACTS[idx]}\n\n⏰ <i>Market open hote hi subah 8:50 AM IST par fresh Top Picks milenge!</i>",
             )
         set_state(conn, "last_850am_picks_date", today_str)
+
+    # 2b. Live Market Hours (9:15 AM - 3:35 PM IST) Open Picks Outcome Watcher -> Instant Admin Learning Card on Target/SL Hit
+    if 915 <= hhmm <= 1535 and is_market_open_day(now_ist):
+        last_watch_ts = int(get_state(conn, "last_live_pick_watch_ts", "0") or "0")
+        if int(time.time()) - last_watch_ts >= 300:
+            set_state(conn, "last_live_pick_watch_ts", str(int(time.time())))
+            threading.Thread(
+                target=refresh_open_picks_performance,
+                args=(conn,),
+                kwargs={"client": client, "notify_admin_on_exit": True},
+                daemon=True,
+            ).start()
 
     # 3. 4:00 PM IST Today's Picks Report + Self-Learning Brain Update
     if 1600 <= hhmm <= 1612 and is_market_open_day(now_ist) and get_state(conn, "last_4pm_report_date") != today_str:
