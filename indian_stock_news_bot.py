@@ -1751,14 +1751,14 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
                     lesson = f"{sym} ({cat}) news par buyer follow-through nahi aaya ({pct_chg:+.1f}%, Nifty {nifty_pct:+.1f}%)."
 
                 # Optional Gemini enrichment for deeper context when quota is healthy
-                if client and not _gemini_in_cooldown():
+                if client and time.time() >= _GEMINI_COOLDOWN_UNTIL:
                     try:
                         pm_prompt = (
                             f"Indian stock {sym} ({cname}) was picked for '{cat}' ({reason[:90]}) but outcome was {st} ({pct_chg:+.1f}%). "
                             f"Nifty today: {nifty_pct:+.1f}%, RSI14: {rsi_val:.1f}, 5D return: {ret_5d:+.1f}%, Vol ratio: {vol_r:.1f}x. "
                             "Write 1 crisp Hinglish sentence (max 22 words) explaining why it failed so the bot avoids this trap next time."
                         )
-                        model_name = GEMINI_PRIMARY_MODEL
+                        model_name = GEMINI_MODEL
                         resp = client.models.generate_content(model=model_name, contents=pm_prompt)
                         txt = (getattr(resp, "text", "") or "").strip()
                         if 15 <= len(txt) <= 180:
