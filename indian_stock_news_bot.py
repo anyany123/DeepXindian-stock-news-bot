@@ -421,6 +421,20 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     conn.execute("CREATE TABLE IF NOT EXISTS bot_state (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS bulk_deal_alerts (
+            deal_key TEXT PRIMARY KEY,
+            trade_date TEXT,
+            symbol TEXT,
+            buy_sell TEXT,
+            value_cr REAL,
+            score INTEGER,
+            client_name TEXT,
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS brain_postmortem_lessons (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             trade_date TEXT,
@@ -2505,6 +2519,7 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     kb = {
         "inline_keyboard": [
             [{"text": "🔔 All Alerts ON (75+ Impact & Watchlist)", "callback_data": "pref:mode_default65"}],
+            [{"text": "🎯 F&O Budget Setup (Ask Budget)", "callback_data": "scan:fno_budget_ask"}],
             [
                 {"text": "🎯 Today's Top Picks", "callback_data": "menu:top_picks"},
                 {"text": "📊 Performance Hub", "callback_data": "menu:perf_hub"},
@@ -2524,24 +2539,101 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# F&O ₹10K Option Buying Confluence Engine (Indices + F&O Stocks, 3 Calls/Day)
+# F&O Catalyst + Budget Engine & Scored Institutional Bulk/Block Deals
 # ---------------------------------------------------------------------------
 
 FNO_LOT_SIZES = {
-    "NIFTY": 75, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120,
+    "NIFTY": 75, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120, "SENSEX": 20,
     "SBIN": 750, "BEL": 2850, "TATASTEEL": 5500, "ONGC": 2250, "NTPC": 1500,
     "POWERGRID": 1800, "BPCL": 1800, "RELIANCE": 500, "INFY": 400, "TCS": 175,
     "HDFCBANK": 550, "ICICIBANK": 700, "AXISBANK": 625, "TATAMOTORS": 550,
     "HAL": 150, "PFC": 1300, "RECLTD": 1000, "HINDALCO": 1400, "JSWSTEEL": 675,
+    "ZYDUSLIFE": 450, "SUNPHARMA": 350, "CIPLA": 650, "DRREDDY": 625, "LUPIN": 425,
+    "AUROPHARMA": 550, "BIOCON": 2500, "DIVISLAB": 200, "GLENMARK": 375,
+    "TITAN": 175, "LT": 150, "MARUTI": 50, "BAJFINANCE": 125, "BHARTIARTL": 475,
+    "WIPRO": 3000, "TECHM": 600, "COALINDIA": 2100, "VEDL": 1150, "DLF": 825,
+    "INDIGO": 150, "TRENT": 100, "POLYCAB": 125, "DIXON": 100, "BHEL": 2625,
+    "KOTAKBANK": 400, "INDUSINDBK": 500, "BANKBARODA": 2925, "PNB": 8000,
+    "CANBK": 6750, "FEDERALBNK": 5000, "IDFCFIRSTB": 7500, "M&M": 200,
+    "HEROMOTOCO": 150, "EICHERMOT": 175, "BAJAJ-AUTO": 75, "ADANIPORTS": 475,
+    "ADANIENT": 300, "ULTRACEMCO": 50, "GRASIM": 250, "HCLTECH": 350,
+    "ASIANPAINT": 200, "ITC": 1600, "HINDUNILVR": 300, "NESTLEIND": 200,
 }
+
 FNO_SCAN_UNIVERSE = [
-    "NIFTY", "BANKNIFTY", "SBIN", "BEL", "RELIANCE", "TATAMOTORS",
-    "ICICIBANK", "AXISBANK", "INFY", "TATASTEEL", "HAL", "PFC", "BPCL", "NTPC",
+    "NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX",
+    "SBIN", "BEL", "RELIANCE", "ZYDUSLIFE", "SUNPHARMA", "TATAMOTORS",
+    "ICICIBANK", "AXISBANK", "INFY", "TATASTEEL", "HAL", "PFC", "BPCL",
+    "NTPC", "CIPLA", "BHEL", "DLF", "HINDALCO", "COALINDIA", "LT",
 ]
 
+INSTITUTIONAL_KEYWORDS = (
+    "bofa", "bank of america", "goldman", "morgan stanley", "jpmorgan", "jp morgan",
+    "citigroup", "citibank", "vanguard", "blackrock", "fidelity", "societe generale",
+    "ubs ", "hsbc", "nomura", "clsa", "macquarie", "bnp paribas", "barclays",
+    "mutual fund", "hdfc mf", "sbi mf", "icici pru", "nippon", "axis mutual",
+    "kotak mahindra", "quant mutual", "dsp ", "mirae", "aditya birla", "motilal",
+    "amc", "life insurance", "lic", "sovereign", "abu dhabi", "gic ", "temasek",
+    "norwegian", "norges", "copthall", "marshall wace", "smallcap world",
+)
 
-def fetch_nse_option_chain(symbol: str = "NIFTY") -> dict | None:
+
+def parse_budget_inr(text: str) -> float | None:
+    """Parses budgets in any Indian style: '5k', '50 k', '50000', '50 thousand', '1.5 lakh', '₹20,000'."""
+    if not text:
+        return None
+    low = text.lower().replace(",", "").replace("₹", " ").replace("rs.", " ").replace("rs ", " ").replace("inr", " ")
+    # Priority 1: explicit lakh/lac
+    m_lac = re.search(r"(\d+(?:\.\d+)?)\s*(?:lakh|lakhs|lac|lacs)\b", low)
+    if m_lac:
+        return float(m_lac.group(1)) * 100000.0
+    # Priority 2: explicit k / thousand
+    m_k = re.search(r"(\d+(?:\.\d+)?)\s*(?:k|thousand|hazar|hazaar)\b", low)
+    if m_k:
+        return float(m_k.group(1)) * 1000.0
+    # Priority 3: plain number >= 1000
+    m_n = re.search(r"\b(\d{4,8}(?:\.\d+)?)\b", low)
+    if m_n:
+        return float(m_n.group(1))
+    return None
+
+
+_LIVE_LOT_CACHE: dict[str, tuple[int, float]] = {}
+
+
+def fetch_nse_live_lot_size(sym: str) -> int:
+    """Fetches current live F&O lot size from NSE (cached 24h); falls back to FNO_LOT_SIZES."""
+    s = sym.strip().upper()
+    cached = _LIVE_LOT_CACHE.get(s)
+    if cached and (time.time() - cached[1]) < 86400:
+        return cached[0]
+    try:
+        headers = {
+            **HTTP_HEADERS,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": f"https://www.nseindia.com/get-quotes/derivatives?symbol={quote_plus(s)}",
+        }
+        r = _NSE_SESSION.get(f"https://www.nseindia.com/api/quote-derivative?symbol={quote_plus(s)}", headers=headers, timeout=6)
+        if r.status_code in (401, 403):
+            _NSE_SESSION.get("https://www.nseindia.com", headers=HTTP_HEADERS, timeout=5)
+            r = _NSE_SESSION.get(f"https://www.nseindia.com/api/quote-derivative?symbol={quote_plus(s)}", headers=headers, timeout=6)
+        if r.status_code == 200:
+            stocks = (r.json().get("stocks") or [])
+            for st in stocks:
+                lot_v = int((st.get("metadata") or {}).get("marketLot") or (st.get("marketDeptOrderBook", {}).get("tradeInfo", {}).get("marketLot")) or 0)
+                if lot_v > 0:
+                    _LIVE_LOT_CACHE[s] = (lot_v, time.time())
+                    return lot_v
+    except Exception:
+        pass
+    return FNO_LOT_SIZES.get(s, 500)
+
+
+def fetch_nse_option_chain(symbol: str = "NIFTY", max_budget: float | None = None) -> dict | None:
     sym = symbol.strip().upper()
+    if sym == "SENSEX":
+        # NSE API does not serve BSE SENSEX option chain; return None cleanly so Yahoo/spot fallback handles it
+        return None
     is_idx = sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
     url = (
         f"https://www.nseindia.com/api/option-chain-indices?symbol={quote_plus(sym)}"
@@ -2577,7 +2669,8 @@ def fetch_nse_option_chain(symbol: str = "NIFTY") -> dict | None:
         res_strike = sup_strike = 0.0
         ce_candidates: list[dict] = []
         pe_candidates: list[dict] = []
-        lot = FNO_LOT_SIZES.get(sym, 500)
+        lot = fetch_nse_live_lot_size(sym)
+        budget_cap = float(max_budget) if max_budget and max_budget > 0 else 1000000.0
 
         for row in rows:
             sp = float(row.get("strikePrice") or 0.0)
@@ -2593,18 +2686,19 @@ def fetch_nse_option_chain(symbol: str = "NIFTY") -> dict | None:
             if pe_oi > max_pe_oi:
                 max_pe_oi = pe_oi
                 sup_strike = sp
-            if abs(sp - spot) / spot <= 0.03:
+            if abs(sp - spot) / spot <= 0.035:
                 atm_ce_chg += int(ce.get("changeinOpenInterest") or 0)
                 atm_pe_chg += int(pe.get("changeinOpenInterest") or 0)
 
             ce_ltp = float(ce.get("lastPrice") or 0.0)
             pe_ltp = float(pe.get("lastPrice") or 0.0)
-            # Strict ₹10K capital budget: 1 Lot Cost <= ₹9,800 & liquid premium
-            min_prem = 3.0 if lot >= 1000 else 12.0
-            if min_prem <= ce_ltp and (ce_ltp * lot) <= 9800.0 and sp >= spot * 0.985 and sp <= spot * 1.05:
-                ce_candidates.append({"strike": sp, "ltp": ce_ltp, "cost": ce_ltp * lot, "oi": ce_oi, "dist": abs(sp - spot)})
-            if min_prem <= pe_ltp and (pe_ltp * lot) <= 9800.0 and sp <= spot * 1.015 and sp >= spot * 0.95:
-                pe_candidates.append({"strike": sp, "ltp": pe_ltp, "cost": pe_ltp * lot, "oi": pe_oi, "dist": abs(sp - spot)})
+            min_prem = 2.0 if lot >= 1000 else 6.0
+            ce_cost = ce_ltp * lot
+            pe_cost = pe_ltp * lot
+            if min_prem <= ce_ltp and ce_cost <= budget_cap and sp >= spot * 0.985 and sp <= spot * 1.07:
+                ce_candidates.append({"strike": sp, "ltp": ce_ltp, "cost": ce_cost, "oi": ce_oi, "dist": abs(sp - spot)})
+            if min_prem <= pe_ltp and pe_cost <= budget_cap and sp <= spot * 1.015 and sp >= spot * 0.93:
+                pe_candidates.append({"strike": sp, "ltp": pe_ltp, "cost": pe_cost, "oi": pe_oi, "dist": abs(sp - spot)})
 
         ce_candidates.sort(key=lambda x: x["dist"])
         pe_candidates.sort(key=lambda x: x["dist"])
@@ -2626,12 +2720,55 @@ def fetch_nse_option_chain(symbol: str = "NIFTY") -> dict | None:
         return None
 
 
-def _evaluate_fno_symbol(sym: str, vix_val: float, session_type: str = "MORNING") -> dict | None:
-    """Evaluates 1 F&O symbol against Legendary Traders' 5 Rules + ₹10K Budget."""
-    y_sym = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}.get(sym, sym)
+def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -> str:
+    """
+    When a Large/Mid Cap F&O company gets an 85+ (or <= -85) instant alert,
+    fetch its live option chain and append a clean CE/PE trade setup box.
+    """
+    sym = re.sub(r"[^A-Z0-9&-]", "", (ticker or "").upper())
+    if not sym or abs(impact_score) < 85:
+        return ""
+    # Default daily 5 catalyst follow-ups strictly target ₹10k-₹15k total per lot
+    oc = fetch_nse_option_chain(sym, max_budget=15000.0)
+    if not oc:
+        return ""
+    is_bull = impact_score >= 85
+    pick = oc["best_ce"] if is_bull else oc["best_pe"]
+    if not pick:
+        return ""
+
+    opt_type = "CE 🟢" if is_bull else "PE 🔴"
+    ltp = pick["ltp"]
+    lot = oc["lot"]
+    lot_cost = pick["cost"]
+    spot = oc["spot"]
+    sl_opt = round(ltp * 0.78, 1)
+    spot_sl = round(spot * (0.992 if is_bull else 1.008), 1)
+    pcr_aligned = (is_bull and oc["pcr"] >= 0.90) or ((not is_bull) and oc["pcr"] <= 1.05)
+    high_conf = abs(impact_score) >= 90 and pcr_aligned
+
+    if high_conf:
+        t_line = f"🎯 <b>Target (High Conviction):</b> ₹{round(ltp * 1.65, 1):,.1f} (+65%)"
+    else:
+        t_line = f"🎯 <b>Target 1:</b> ₹{round(ltp * 1.30, 1):,.1f} (+30%) | <b>Target 2:</b> ₹{round(ltp * 1.65, 1):,.1f} (+65%)"
+
+    return (
+        f"\n\n⚡ <b>F&O CATALYST SETUP ({sym} • Exp {oc['expiry']})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🔥 <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{spot:,.1f} | <b>PCR:</b> {oc['pcr']}\n"
+        f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Live):</b> ₹{lot_cost:,.0f} (Target ₹10K–15K ✅)\n"
+        f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} (-22%) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
+        f"{t_line}\n"
+        f"⏳ <b>Timeframe:</b> Intraday – 2 Days | <i>+20% par SL cost par trail karein.</i>\n"
+        f"⚠️ <i>SEBI Warning: Live OI + catalyst setup hai, financial advice nahi.</i>"
+    )
+
+
+def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> dict | None:
+    y_sym = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "SENSEX": "^BSESN"}.get(sym, sym)
     q_spot = fetch_yahoo_quote_details(y_sym)
-    tech = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY") else None
-    oc = fetch_nse_option_chain(sym)
+    tech = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
+    oc = fetch_nse_option_chain(sym, max_budget=budget_inr)
     if not oc:
         return None
 
@@ -2642,10 +2779,9 @@ def _evaluate_fno_symbol(sym: str, vix_val: float, session_type: str = "MORNING"
     pe_vs_ce = oc["atm_pe_chg"] - oc["atm_ce_chg"]
     spot_pct = float(q_spot["pct"]) if q_spot else 0.0
     ema20 = float(tech["ema20"]) if tech else spot
-    vol_r = float(tech["vol_ratio"]) if tech else 1.3
+    vol_r = float(tech["vol_ratio"]) if tech else 1.25
 
-    # Legendary Traders' 5 Rules Filter
-    if vix_val < 11.0:
+    if vix_val < 10.5:
         return None
 
     signal = None
@@ -2653,20 +2789,16 @@ def _evaluate_fno_symbol(sym: str, vix_val: float, session_type: str = "MORNING"
     score = 0.0
     reason = ""
 
-    # Bullish Confluence: Spot >= EMA20 (Minervini) + PCR >= 1.05 + Put Writing > Call Writing + Room to Res
-    if pcr >= 1.05 and pe_vs_ce > 0 and spot >= ema20 * 0.997 and spot_pct >= -0.15 and spot < res_s and oc["best_ce"]:
-        if session_type != "BTST" or spot_pct >= 0.35:
-            signal = "BUY_CE"
-            pick = oc["best_ce"]
-            score = (pcr * 30.0) + min(25.0, vol_r * 10.0) + max(0.0, spot_pct * 8.0)
-            reason = f"Spot > EMA20 + PCR {pcr} + Heavy Put Writing (+{oc['atm_pe_chg']:,}) + Vol {vol_r:.1f}x"
-    # Bearish Confluence: Spot <= EMA20 (Weinstein) + PCR <= 0.85 + Call Writing > Put Writing + Room to Sup
-    elif pcr <= 0.85 and pe_vs_ce < 0 and spot <= ema20 * 1.003 and spot_pct <= 0.15 and spot > sup_s and oc["best_pe"]:
-        if session_type != "BTST" or spot_pct <= -0.35:
-            signal = "BUY_PE"
-            pick = oc["best_pe"]
-            score = ((2.0 - pcr) * 30.0) + min(25.0, vol_r * 10.0) + max(0.0, -spot_pct * 8.0)
-            reason = f"Spot < EMA20 + PCR {pcr} + Heavy Call Writing (+{oc['atm_ce_chg']:,}) + Vol {vol_r:.1f}x"
+    if pcr >= 1.02 and pe_vs_ce >= 0 and spot >= ema20 * 0.995 and spot_pct >= -0.25 and spot < res_s and oc["best_ce"]:
+        signal = "BUY_CE"
+        pick = oc["best_ce"]
+        score = (pcr * 28.0) + min(25.0, vol_r * 10.0) + max(0.0, spot_pct * 8.0)
+        reason = f"Bullish OI (PCR {pcr}) + Put Writing (+{oc['atm_pe_chg']:,}) + Spot > EMA20"
+    elif pcr <= 0.88 and pe_vs_ce <= 0 and spot <= ema20 * 1.005 and spot_pct <= 0.25 and spot > sup_s and oc["best_pe"]:
+        signal = "BUY_PE"
+        pick = oc["best_pe"]
+        score = ((2.0 - pcr) * 28.0) + min(25.0, vol_r * 10.0) + max(0.0, -spot_pct * 8.0)
+        reason = f"Bearish OI (PCR {pcr}) + Call Writing (+{oc['atm_ce_chg']:,}) + Spot < EMA20"
 
     if not signal or not pick:
         return None
@@ -2676,108 +2808,128 @@ def _evaluate_fno_symbol(sym: str, vix_val: float, session_type: str = "MORNING"
     }
 
 
-def build_fno_10k_buying_setup(symbol: str = "AUTO", session_type: str = "MORNING", conn: sqlite3.Connection | None = None) -> str:
+def build_fno_budget_setup(budget_inr: float, conn: sqlite3.Connection | None = None, symbol: str = "AUTO") -> str:
+    budget_inr = max(1000.0, float(budget_inr))
     q_vix = fetch_yahoo_quote_details("^INDIAVIX")
     vix_val = float(q_vix["price"]) if q_vix else 13.5
     sym_req = symbol.strip().upper()
 
     candidates_to_scan = [sym_req] if sym_req != "AUTO" else list(FNO_SCAN_UNIVERSE)
-    # Prioritize F&O stocks that had strong news today
+    # Prioritize F&O companies with strong recent news catalysts
     if sym_req == "AUTO" and conn is not None:
         try:
             with DB_LOCK:
                 rows = conn.execute(
-                    "SELECT DISTINCT ticker FROM digest_queue WHERE created_at >= ? AND ABS(score) >= 55",
+                    "SELECT DISTINCT ticker FROM digest_queue WHERE created_at >= ? AND ABS(score) >= 60 ORDER BY ABS(score) DESC LIMIT 10",
                     (int(time.time()) - 86400,),
                 ).fetchall()
             for (tk,) in rows:
-                t_up = re.sub(r"[^A-Z0-9]", "", (tk or "").upper())
-                if t_up in FNO_LOT_SIZES and t_up not in candidates_to_scan:
-                    candidates_to_scan.insert(2, t_up)
+                t_up = re.sub(r"[^A-Z0-9&-]", "", (tk or "").upper())
+                if t_up and t_up not in candidates_to_scan and t_up not in ("NA", "NONE", "MACRO"):
+                    candidates_to_scan.insert(0, t_up)
         except Exception:
             pass
 
-    best_setup = None
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        results = list(ex.map(lambda s: _evaluate_fno_symbol(s, vix_val, session_type), candidates_to_scan[:10]))
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        results = list(ex.map(lambda s: _evaluate_fno_budget_symbol(s, vix_val, budget_inr), candidates_to_scan[:14]))
     valid = [r for r in results if r]
-    if valid:
-        valid.sort(key=lambda x: x["score"], reverse=True)
-        best_setup = valid[0]
-
-    sess_title = {
-        "MORNING": "MORNING SNIPER (9:21 AM)",
-        "AFTERNOON": "AFTERNOON BREAKOUT (1:15 PM)",
-        "BTST": "3:15 PM BTST / NEXT-DAY HOLD",
-    }.get(session_type, "LIVE ₹10K SETUP")
-
-    if not best_setup:
-        fallback_sym = "NIFTY" if sym_req == "AUTO" else sym_req
-        oc = fetch_nse_option_chain(fallback_sym)
-        q_sp = fetch_yahoo_quote_details("^NSEI" if fallback_sym == "NIFTY" else fallback_sym)
-        sp_txt = f"{oc['spot']:,.1f}" if oc else (f"{q_sp['price']:,.1f}" if q_sp else "Live feed busy")
-        pcr_txt = f"{oc['pcr']}" if oc else "N/A"
+    if not valid:
         return (
-            f"🎯 <b>F&O ₹10K {sess_title}</b>\n"
+            f"🎯 <b>F&O BUDGET SETUP (Budget: ₹{budget_inr:,.0f})</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"📊 <b>{fallback_sym} Spot:</b> {sp_txt} | <b>VIX:</b> {vix_val:.2f} | <b>PCR:</b> {pcr_txt}\n\n"
-            f"⏸️ <b>VERDICT: NO TRADE (Capital Bachao!)</b>\n"
-            f"📝 Jesse Livermore Rule: Abhi kisi bhi Index ya F&O Stock me Trend + OI + ₹10K Budget ka A+ Confluence nahi bana.\n"
-            f"💡 <i>Jab tak saaf breakout aur OI support na ho, ₹10K capital safe rakhna hi 80%+ win-rate ka secret hai.</i>\n\n"
+            f"📊 <b>India VIX:</b> {vix_val:.2f}\n"
+            f"⏸️ <b>Abhi koi A+ F&O setup ₹{budget_inr:,.0f} budget ke andar fit nahi hua.</b>\n"
+            f"💡 Ya toh market abhi choppy/mixed OI me hai ya is budget me liquid ATM/near-OTM lot available nahi hai. Thodi der baad dubara check karein.\n\n"
             f"⚠️ <i>SEBI Warning: Research analysis hai, financial advice nahi.</i>"
         )
 
-    sym = best_setup["symbol"]
-    oc = best_setup["oc"]
-    spot = best_setup["spot"]
-    spot_pct = best_setup["spot_pct"]
-    signal = best_setup["signal"]
-    pick = best_setup["pick"]
+    valid.sort(key=lambda x: x["score"], reverse=True)
+    best = valid[0]
+    sym = best["symbol"]
+    oc = best["oc"]
+    pick = best["pick"]
+    signal = best["signal"]
     opt_type = "CE 🟢" if signal == "BUY_CE" else "PE 🔴"
     ltp = pick["ltp"]
-    sl_pct = 0.75 if session_type == "BTST" else 0.80
-    sl_opt = round(ltp * sl_pct, 1)
-    t1_opt = round(ltp * 1.25, 1)
-    t2_opt = round(ltp * (1.60 if session_type == "BTST" else 1.45), 1)
-    max_risk = (ltp - sl_opt) * oc["lot"]
-    spot_sl = round(spot * (0.995 if signal == "BUY_CE" else 1.005), 1)
-    hold_note = (
-        "🌙 <b>Hold Rule (BTST):</b> Kal subah 9:15–9:45 AM gap/momentum par T1/T2 book karein; overnight gap risk ke liye 1 lot hi rakhein."
-        if session_type == "BTST"
-        else "🛡️ <b>Paul Tudor Jones Rule:</b> +15–20% par SL Cost par trail karein; T1 par 50% book karein."
-    )
+    lot_cost = pick["cost"]
+    lots = max(1, int(budget_inr // max(1.0, lot_cost)))
+    total_qty = lots * oc["lot"]
+    total_margin = lots * lot_cost
+    sl_opt = round(ltp * 0.80, 1)
+    max_risk = (ltp - sl_opt) * total_qty
+    spot_sl = round(best["spot"] * (0.994 if signal == "BUY_CE" else 1.006), 1)
+
+    high_conf = best["score"] >= 62.0
+    if high_conf:
+        t_line = f"🎯 <b>Target (High Confidence):</b> ₹{round(ltp * 1.50, 1):,.1f} (+50%)"
+    else:
+        t_line = f"🎯 <b>Target 1:</b> ₹{round(ltp * 1.25, 1):,.1f} (+25%) | <b>Target 2:</b> ₹{round(ltp * 1.50, 1):,.1f} (+50%)"
 
     return (
-        f"🎯 <b>F&O ₹10K {sess_title}</b>\n"
+        f"🎯 <b>F&O BEST SETUP (Budget: ₹{budget_inr:,.0f})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔥 <b>A+ CONFLUENCE: BUY {sym} {pick['strike']:,.0f} {opt_type}</b> (Exp {oc['expiry']})\n"
-        f"📊 <b>Spot:</b> {spot:,.1f} ({spot_pct:+.2f}%) | <b>VIX:</b> {vix_val:.2f} | <b>PCR:</b> {oc['pcr']}\n"
+        f"🔥 <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> (Exp {oc['expiry']})\n"
+        f"📊 <b>Spot:</b> ₹{best['spot']:,.1f} ({best['spot_pct']:+.2f}%) | <b>VIX:</b> {vix_val:.2f} | <b>PCR:</b> {oc['pcr']}\n"
         f"🧱 <b>Support:</b> {oc['sup_strike']:,.0f} | <b>Resistance:</b> {oc['res_strike']:,.0f}\n\n"
-        f"💰 <b>Entry Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({oc['lot']} Qty):</b> ₹{pick['cost']:,.0f} (Under ₹10K ✅)\n"
-        f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} (Max Risk: ₹{max_risk:,.0f}) • <b>Spot SL:</b> {spot_sl:,.1f}\n"
-        f"🎯 <b>Target 1:</b> ₹{t1_opt:,.1f} (+25%) | <b>Target 2:</b> ₹{t2_opt:,.1f} ({'+60% Next-Day' if session_type == 'BTST' else '+45%'})\n"
-        f"📝 <b>Top-Traders Confluence:</b> {best_setup['reason']}\n"
-        f"{hold_note}\n\n"
-        f"⚠️ <i>SEBI Warning: Options buying high-risk hai; strict SL & ₹10K sizing follow karein.</i>"
+        f"💰 <b>Entry Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({oc['lot']} Qty):</b> ₹{lot_cost:,.0f}\n"
+        f"📦 <b>Recommended Lots:</b> <b>{lots} Lot(s)</b> ({total_qty:,} Qty) • <b>Total Used:</b> ₹{total_margin:,.0f}\n"
+        f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} (Max Risk: ₹{max_risk:,.0f}) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
+        f"{t_line}\n"
+        f"⏳ <b>Timeframe:</b> Intraday – 2 Days | <i>+15–20% par SL Cost par trail karein.</i>\n"
+        f"📝 <b>Logic:</b> {best['reason']}\n\n"
+        f"⚠️ <i>SEBI Warning: Options buying high-risk hai; broker app me exact lot margin verify karke strict SL follow karein.</i>"
     )
 
 
-def send_fno_10k_setup(chat_id: str, symbol: str = "AUTO", session_type: str = "LIVE") -> None:
-    msg = build_fno_10k_buying_setup(symbol, session_type=session_type)
-    kb = {
-        "inline_keyboard": [
-            [
-                {"text": "🔍 Auto Best (Stocks+Index)", "callback_data": "scan:fno"},
-                {"text": "📊 NIFTY", "callback_data": "scan:fno_nifty"},
-                {"text": "🏦 BANKNIFTY", "callback_data": "scan:fno_bnf"},
-            ],
-            [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
-        ]
-    }
-    send_telegram_text(chat_id, msg, reply_markup=kb)
+def send_fno_budget_prompt(conn: sqlite3.Connection, chat_id: str) -> None:
+    set_state(conn, f"awaiting_fno_budget:{chat_id}", "1")
+    msg = (
+        "🎯 <b>F&O BUDGET SETUP</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Aapka F&O budget kitna hai?\n\n"
+        "Seedhe likh kar bhejo — jaise: <code>5k</code>, <code>15000</code>, <code>50 thousand</code>, ya <code>1 lakh</code>\n"
+        "<i>Main sabhi Indices (NIFTY, BANKNIFTY, SENSEX, FINNIFTY) aur F&O Companies scan karke best setup + lots + SL + Target nikal dunga!</i>"
+    )
+    send_telegram_text(chat_id, msg)
 
 
-def fetch_nse_bulk_deals_text() -> str:
+def _score_bulk_deal(deal: dict) -> tuple[int, float, str]:
+    """Returns (impact_score, value_cr, deal_time_str)."""
+    qty_raw = str(deal.get("qty") or deal.get("quantity") or "0").replace(",", "")
+    prc_raw = str(deal.get("watp") or deal.get("tradePrice") or "0").replace(",", "")
+    try:
+        qty_f = float(qty_raw)
+        prc_f = float(prc_raw)
+    except Exception:
+        qty_f = prc_f = 0.0
+    val_cr = (qty_f * prc_f) / 1e7
+    client_l = str(deal.get("clientName") or "").lower()
+    is_inst = any(k in client_l for k in INSTITUTIONAL_KEYWORDS)
+    bs = str(deal.get("buySell") or "").upper()
+    sign = 1 if "BUY" in bs else -1
+
+    base = 35
+    if val_cr >= 200:
+        base = 88
+    elif val_cr >= 100:
+        base = 82
+    elif val_cr >= 50:
+        base = 76
+    elif val_cr >= 25:
+        base = 68
+    elif val_cr >= 10:
+        base = 55
+
+    if is_inst:
+        base = min(94, base + 12)
+
+    dt_str = str(deal.get("date") or deal.get("dt") or deal.get("tradeDate") or "").strip()
+    if not dt_str:
+        dt_str = datetime.now(IST).strftime("%d %b, %I:%M %p IST")
+    return sign * base, val_cr, dt_str
+
+
+def fetch_nse_bulk_deals_raw() -> list[dict]:
     try:
         headers = {**HTTP_HEADERS, "Referer": "https://www.nseindia.com/report-detail/display-bulk-and-block-deals"}
         r = _NSE_SESSION.get("https://www.nseindia.com/api/snapshot-capital-market-largedeal", headers=headers, timeout=8)
@@ -2785,23 +2937,81 @@ def fetch_nse_bulk_deals_text() -> str:
             _NSE_SESSION.get("https://www.nseindia.com", headers=HTTP_HEADERS, timeout=6)
             r = _NSE_SESSION.get("https://www.nseindia.com/api/snapshot-capital-market-largedeal", headers=headers, timeout=8)
         if r.status_code != 200:
-            return "⚠️ NSE Bulk Deals API abhi respond nahi kar raha."
+            return []
         data = r.json()
-        deals = (data.get("BULK_DEALS_DATA") or data.get("BLOCK_DEALS_DATA") or [])[:10]
-        if not deals:
-            return "🏦 Aaj abhi tak koi badi NSE Bulk/Block Deal report nahi hui."
-        lines = []
-        for d in deals[:8]:
-            sym = d.get("symbol") or "N/A"
-            client_n = (d.get("clientName") or "Institution")[:32]
-            bs = (d.get("buySell") or "").upper()
-            qty = d.get("qty") or ""
-            prc = d.get("watp") or ""
-            dot = "🟢 BUY" if "BUY" in bs else "🔴 SELL"
-            lines.append(f"• {dot} <b>{html.escape(sym)}</b> @ ₹{prc} (Qty: {qty})\n   🏛️ <i>{html.escape(client_n)}</i>")
-        return "\n".join(lines)
+        return list((data.get("BULK_DEALS_DATA") or []) + (data.get("BLOCK_DEALS_DATA") or []))
     except Exception:
-        return "⚠️ Bulk Deals fetch karne me temporary issue aaya."
+        return []
+
+
+def fetch_nse_bulk_deals_text() -> str:
+    deals = fetch_nse_bulk_deals_raw()
+    if not deals:
+        return "🏦 Aaj abhi tak koi badi NSE Bulk/Block Deal report nahi hui (ya NSE API busy hai)."
+    scored = []
+    for d in deals:
+        sc, val_cr, dt_str = _score_bulk_deal(d)
+        scored.append((abs(sc), val_cr, sc, dt_str, d))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    lines = []
+    for _, val_cr, sc, dt_str, d in scored[:10]:
+        sym = d.get("symbol") or "N/A"
+        client_n = (d.get("clientName") or "Institution")[:34]
+        bs = (d.get("buySell") or "").upper()
+        qty = d.get("qty") or ""
+        prc = d.get("watp") or ""
+        dot = "🟢 BUY" if "BUY" in bs else "🔴 SELL"
+        val_txt = f"₹{val_cr:,.1f} Cr" if val_cr >= 0.1 else ""
+        lines.append(
+            f"• {dot} <b>{html.escape(sym)}</b> @ ₹{prc} (Qty: {qty}) {f'| <b>{val_txt}</b>' if val_txt else ''} | Score: <b>{sc:+d}</b>\n"
+            f"   🏛️ <i>{html.escape(client_n)}</i> • 🕒 {html.escape(dt_str)}"
+        )
+    return "\n".join(lines)
+
+
+def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[dict]) -> int:
+    """Scores NSE Bulk/Block deals and sends instant alerts for big institutional deals (abs(score) >= 75)."""
+    if not subs:
+        return 0
+    deals = fetch_nse_bulk_deals_raw()
+    if not deals:
+        return 0
+    sent = 0
+    now_ts = int(time.time())
+    for d in deals:
+        sym = str(d.get("symbol") or "").strip().upper()
+        client_n = str(d.get("clientName") or "Institution").strip()
+        bs = str(d.get("buySell") or "").upper()
+        qty = str(d.get("qty") or "")
+        prc = str(d.get("watp") or "")
+        sc, val_cr, dt_str = _score_bulk_deal(d)
+        if abs(sc) < 75 or not sym:
+            continue
+        deal_key = hashlib.sha256(f"{sym}|{bs}|{client_n}|{qty}|{prc}|{dt_str}".encode()).hexdigest()[:24]
+        with DB_LOCK:
+            exists = conn.execute("SELECT 1 FROM bulk_deal_alerts WHERE deal_key = ?", (deal_key,)).fetchone()
+            if exists:
+                continue
+            conn.execute(
+                "INSERT INTO bulk_deal_alerts (deal_key, trade_date, symbol, buy_sell, value_cr, score, client_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (deal_key, dt_str, sym, bs, val_cr, sc, client_n[:60], now_ts),
+            )
+            conn.commit()
+        dot = "🟢 INSTITUTIONAL BUY" if sc > 0 else "🔴 INSTITUTIONAL SELL"
+        msg = (
+            f"🏦 <b>INSTANT BULK / BLOCK DEAL ALERT</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"{dot} — <b>{html.escape(sym)}</b>\n"
+            f"📊 <b>Score:</b> {sc:+d}/100 | <b>Value:</b> ₹{val_cr:,.1f} Cr\n"
+            f"💰 <b>Price:</b> ₹{prc} | <b>Qty:</b> {qty}\n"
+            f"🏛️ <b>Party:</b> {html.escape(client_n[:60])}\n"
+            f"🕒 <b>Deal Date/Time:</b> {html.escape(dt_str)}\n\n"
+            f"⚠️ <i>SEBI Warning: Institutional deal alert hai, financial advice nahi.</i>"
+        )
+        eligible = [s for s in subs if not s.get("only_top_picks")]
+        if eligible and broadcast_to_subscribers(conn, eligible, msg) > 0:
+            sent += 1
+    return sent
 
 
 def send_scanners_menu(chat_id: str) -> None:
@@ -2821,7 +3031,7 @@ def send_scanners_menu(chat_id: str) -> None:
                 {"text": "💰 Orders & Promoter Buys", "callback_data": "scan:bull_catalysts"},
             ],
             [
-                {"text": "🎯 F&O ₹10K Option Buying", "callback_data": "scan:fno"},
+                {"text": "🎯 F&O Budget Setup", "callback_data": "scan:fno_budget_ask"},
                 {"text": "🏦 Bulk / Block Deals", "callback_data": "scan:bulk"},
             ],
             [
@@ -2872,14 +3082,11 @@ def run_scanner_action(conn: sqlite3.Connection, chat_id: str, action: str) -> N
     if action == "brain":
         send_ai_brain_dashboard(conn, chat_id)
         return
+    if action == "fno_budget_ask":
+        send_fno_budget_prompt(conn, chat_id)
+        return
     if action == "fno":
-        send_fno_10k_setup(chat_id, "AUTO")
-        return
-    if action == "fno_nifty":
-        send_fno_10k_setup(chat_id, "NIFTY")
-        return
-    if action == "fno_bnf":
-        send_fno_10k_setup(chat_id, "BANKNIFTY")
+        send_fno_budget_prompt(conn, chat_id)
         return
     if action == "bulk":
         bd = fetch_nse_bulk_deals_text()
@@ -3096,6 +3303,21 @@ def check_custom_price_alerts(conn: sqlite3.Connection) -> None:
 def process_natural_message(client: genai.Client | None, conn: sqlite3.Connection, chat_id: str, text: str) -> None:
     txt = (text or "").strip()
     low = txt.lower()
+
+    # 0. Budget-based F&O Setup (after tapping button OR asking in natural language)
+    awaiting_b = get_state(conn, f"awaiting_fno_budget:{chat_id}", "0") == "1"
+    fno_intent = any(k in low for k in ("fno", "f&o", "future", "option", "call", "put", "budget", "setup"))
+    if awaiting_b or fno_intent:
+        b = parse_budget_inr(txt)
+        if b:
+            set_state(conn, f"awaiting_fno_budget:{chat_id}", "0")
+            send_telegram_text(chat_id, f"🔍 ₹{b:,.0f} budget me sabhi Indices (NIFTY, BANKNIFTY, SENSEX, FINNIFTY) & F&O companies scan ho rahi hain (~5 sec)...")
+            send_telegram_text(chat_id, build_fno_budget_setup(b, conn=conn))
+            return
+        if awaiting_b and not any(k in low for k in ("cancel", "stop", "exit", "no")):
+            send_telegram_text(chat_id, "⚠️ Please sahi budget likhein — jaise: <code>5k</code>, <code>15000</code>, <code>50 thousand</code>, ya <code>1 lakh</code>.")
+            return
+        set_state(conn, f"awaiting_fno_budget:{chat_id}", "0")
 
     # 1. Custom Natural-Language Alert Threshold ("muje sirf 85+ impact vala news bhejna", "score 80+ set karo")
     m_sc = re.search(r"(?:sirf|only|score|impact|threshold|above|over)?\s*(\d{2,3})\s*\+?(?:\s*(?:impact|score|news|alert|alerts|vala|wala|se upar))?", low)
@@ -3324,9 +3546,12 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
         elif text.startswith("/brain"):
             send_ai_brain_dashboard(conn, chat_id)
         elif text.startswith("/fno"):
-            parts = text.split()
-            sym_arg = parts[1].upper() if len(parts) > 1 else "AUTO"
-            send_fno_10k_setup(chat_id, sym_arg)
+            b = parse_budget_inr(text)
+            if b:
+                send_telegram_text(chat_id, f"🔍 ₹{b:,.0f} budget me sabhi Indices & F&O stocks scan ho rahe hain (~5 sec)...")
+                send_telegram_text(chat_id, build_fno_budget_setup(b, conn=conn))
+            else:
+                send_fno_budget_prompt(conn, chat_id)
         elif text.startswith("/bulk"):
             bd = fetch_nse_bulk_deals_text()
             send_telegram_text(chat_id, f"🏦 <b>NSE INSTITUTIONAL BULK / BLOCK DEALS</b>\n━━━━━━━━━━━━━━━━━━\n{bd}")
@@ -3421,22 +3646,6 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         broadcast_to_subscribers(conn, [s for s in subs if not s.get("only_top_picks")], f"🌆 <b>POST-MARKET FII/DII WRAP ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) + f"\n\n🏦 <b>FII / DII Cash:</b>\n{fetch_nse_fii_dii()}")
         set_state(conn, "last_postmarket_date", today_str)
 
-    # 6b. 3 Daily F&O ₹10K Option Buying Calls (9:21 AM Morning, 1:15 PM Afternoon, 3:15 PM BTST Hold)
-    if 921 <= hhmm <= 932 and is_market_open_day(now_ist) and get_state(conn, "last_921am_fno_date") != today_str:
-        fno_msg = build_fno_10k_buying_setup("AUTO", session_type="MORNING", conn=conn)
-        broadcast_to_subscribers(conn, subs, "⏰ <b>CALL 1/3 • MORNING F&O ₹10K SNIPER</b>\n" + fno_msg)
-        set_state(conn, "last_921am_fno_date", today_str)
-
-    if 1315 <= hhmm <= 1326 and is_market_open_day(now_ist) and get_state(conn, "last_115pm_fno_date") != today_str:
-        fno_msg = build_fno_10k_buying_setup("AUTO", session_type="AFTERNOON", conn=conn)
-        broadcast_to_subscribers(conn, subs, "⏰ <b>CALL 2/3 • AFTERNOON F&O ₹10K SNIPER</b>\n" + fno_msg)
-        set_state(conn, "last_115pm_fno_date", today_str)
-
-    if 1515 <= hhmm <= 1525 and is_market_open_day(now_ist) and get_state(conn, "last_315pm_btst_date") != today_str:
-        fno_msg = build_fno_10k_buying_setup("AUTO", session_type="BTST", conn=conn)
-        broadcast_to_subscribers(conn, subs, "⏰ <b>CALL 3/3 • 3:15 PM BTST / NEXT-DAY HOLD</b>\n" + fno_msg)
-        set_state(conn, "last_315pm_btst_date", today_str)
-
     # 6c. 6:30 PM IST Institutional Bulk / Block Deals Wrap
     if 1830 <= hhmm <= 1845 and is_market_open_day(now_ist) and get_state(conn, "last_630pm_bulk_date") != today_str:
         bd = fetch_nse_bulk_deals_text()
@@ -3521,6 +3730,32 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
                     alert_text = format_flash_alert(item, a)
                     if broadcast_to_subscribers(conn, eligible, alert_text) > 0:
                         alerts_sent += 1
+                        # Non-blocking follow-up: send F&O Catalyst Setup separately AFTER instant alert (zero delay, max 5/day)
+                        if abs(a.impact_score) >= 85 and a.market_cap in ("Large Cap", "Mid Cap"):
+                            _t_code = a.ticker_or_code
+                            _t_score = int(a.impact_score)
+                            _t_cat = a.category
+                            _t_subs = list(eligible)
+                            def _send_fno_followup(t_code=_t_code, t_score=_t_score, t_cat=_t_cat, t_subs=_t_subs):
+                                try:
+                                    today_k = f"fno_cat_count:{datetime.now(IST).strftime('%Y-%m-%d')}"
+                                    with DB_LOCK:
+                                        used = int(get_state(conn, today_k, "0") or "0")
+                                    if used >= 5:
+                                        return
+                                    fno_box = build_catalyst_fno_box(t_code, t_score, t_cat)
+                                    if not fno_box:
+                                        return
+                                    with DB_LOCK:
+                                        used_now = int(get_state(conn, today_k, "0") or "0")
+                                        if used_now >= 5:
+                                            return
+                                        set_state(conn, today_k, str(used_now + 1))
+                                    followup_msg = f"🎯 <b>F&O CALL/PUT FOLLOW-UP ({used_now + 1}/5 Today)</b>" + fno_box
+                                    broadcast_to_subscribers(conn, t_subs, followup_msg)
+                                except Exception as exc:
+                                    logger.warning("F&O follow-up error: %s", exc)
+                            threading.Thread(target=_send_fno_followup, daemon=True).start()
     return alerts_sent
 
 
@@ -3560,6 +3795,11 @@ def run_media_cycle(client: genai.Client, conn: sqlite3.Connection, dry_run: boo
         for res in ex.map(lambda f: fetch_feed_entries(f, 15), media_feeds):
             raw_items.extend(res)
     sent = process_news_items(client, conn, raw_items, subs, dry_run=dry_run, max_batches=2)
+    if not dry_run:
+        try:
+            sent += check_and_alert_high_impact_bulk_deals(conn, subs)
+        except Exception:
+            pass
     logger.info("[Media Cycle] Active subs: %d | Flash alerts sent: %d", len(subs), sent)
 
 
