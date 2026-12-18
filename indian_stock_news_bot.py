@@ -209,7 +209,7 @@ HTTP_HEADERS = {
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("deepx_stock_bot")
 
-DB_LOCK = threading.Lock()
+DB_LOCK = threading.RLock()
 _CACHE_LOCK = threading.Lock()
 _QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
 _FUND_CACHE: dict[str, tuple[float, dict]] = {}
@@ -4657,8 +4657,7 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
                             def _send_fno_followup(t_code=_t_code, t_score=_t_score, t_cat=_t_cat, t_subs=_t_subs):
                                 try:
                                     today_k = f"fno_cat_count:{datetime.now(IST).strftime('%Y-%m-%d')}"
-                                    with DB_LOCK:
-                                        used = int(get_state(conn, today_k, "0") or "0")
+                                    used = int(get_state(conn, today_k, "0") or "0")
                                     if used >= 5:
                                         return
                                     fno_box = build_catalyst_fno_box(t_code, t_score, t_cat)
