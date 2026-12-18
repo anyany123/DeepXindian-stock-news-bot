@@ -953,12 +953,20 @@ def fetch_stock_fundamentals(symbol_base: str) -> dict:
         if r.status_code == 200:
             txt = r.text
             def _grab(label: str) -> str:
-                m = re.search(rf"{label}.*?<span class=\"number\">([^<]+)</span>", txt, re.S | re.I)
+                # Strictly anchor to Screener ratio <li> so ROE never grabs Market Cap / Profit numbers
+                pat_li = rf'<span class="name">\s*{re.escape(label)}\s*</span>\s*<span class="nowrap value">.*?<span class="number">([^<]+)</span>'
+                m = re.search(pat_li, txt, re.S | re.I)
                 return m.group(1).strip() if m else ""
             out["mcap_cr"] = _grab("Market Cap")
-            out["pe"] = _grab("Stock P/E")
-            out["roe"] = _grab("ROE")
-            out["roce"] = _grab("ROCE")
+            pe_raw = _grab("Stock P/E")
+            pe_num = _parse_float_metric(pe_raw)
+            out["pe"] = f"{pe_num:.1f}" if (pe_num is not None and -500 <= pe_num <= 500) else ""
+            roe_raw = _grab("ROE")
+            roe_num = _parse_float_metric(roe_raw)
+            out["roe"] = f"{roe_num:.1f}%" if (roe_num is not None and -150 <= roe_num <= 150) else ""
+            roce_raw = _grab("ROCE")
+            roce_num = _parse_float_metric(roce_raw)
+            out["roce"] = f"{roce_num:.1f}%" if (roce_num is not None and -150 <= roce_num <= 150) else ""
             out["book_val"] = _grab("Book Value")
             m_prom = re.search(r"Promoters.*?<td[^>]*>([0-9.]+%?)</td>", txt, re.S | re.I)
             if m_prom:
@@ -1052,7 +1060,8 @@ def compute_technical_profile(symbol_base: str) -> dict | None:
             vols = [v for v in (q.get("volume") or []) if v is not None]
             if len(closes) < 25:
                 continue
-            cmp_p = float(closes[-1])
+            meta_live = res.get("meta", {}).get("regularMarketPrice")
+            cmp_p = float(meta_live) if (meta_live and float(meta_live) > 0) else float(closes[-1])
             ema20 = _calc_ema(closes[-40:], 20)
             ema50 = _calc_ema(closes[-80:], 50)
             rsi14 = _calc_rsi(closes, 14)
@@ -1764,7 +1773,7 @@ def _format_elapsed_duration(pick_date_str: str, created_at_ts: int) -> tuple[in
         hours = max(0.1, round((now_ts - int(created_at_ts)) / 3600.0, 1))
     else:
         try:
-            pdt = datetime.strptime((pick_date_str or "")[:10], "%Y-%m-%d").replace(hour=8, minute=50, tzinfo=IST)
+            pdt = datetime.strptime((pick_date_str or "")[:10], "%Y-%m-%d").replace(hour=9, minute=17, tzinfo=IST)
             hours = max(0.1, round((now_ts - int(pdt.timestamp())) / 3600.0, 1))
         except Exception:
             hours = 0.0
@@ -2398,10 +2407,20 @@ def refresh_open_picks_performance(conn: sqlite3.Connection, client: genai.Clien
         new_st, pct = evaluate_pick_status(entry, tgt, sl, cur_p)
         high_pct_now = ((day_hi - entry) / entry) * 100.0
 
-        if day_hi >= tgt:
-            new_st = "TARGET_HIT"
-        elif day_lo <= sl and new_st != "TARGET_HIT":
-            new_st = "SL_HIT"
+        now_ist_chk = datetime.now(IST)
+        hhmm_chk = now_ist_chk.hour * 100 + now_ist_chk.minute
+        age_sec = int(time.time()) - int(created_ts or 0)
+        is_same_day_fresh = (pdate == today_str and (hhmm_chk < 917 or age_sec < 900))
+        if is_same_day_fresh:
+            # Guard against opening-tick glitches / stale entry prices falsely firing TARGET_HIT or SL_HIT
+            if new_st in ("TARGET_HIT", "SL_HIT") or day_hi >= tgt or day_lo <= sl:
+                logger.warning("Skipping premature/stale hit check for %s (entry=%.2f, cur=%.2f, hi=%.2f, age=%ds)", sym, entry, cur_p, day_hi, age_sec)
+            new_st = "OPEN"
+        else:
+            if day_hi >= tgt:
+                new_st = "TARGET_HIT"
+            elif day_lo <= sl and new_st != "TARGET_HIT":
+                new_st = "SL_HIT"
 
         best_price = max(float(old_peak_p or entry), day_hi, cur_p)
         best_pct = ((best_price - entry) / entry) * 100.0
@@ -2474,7 +2493,7 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
         recent_winners = {
             r[0].upper()
             for r in conn.execute(
-                "SELECT DISTINCT symbol FROM stock_picks_history WHERE created_at >= ? AND status IN ('TARGET_HIT', 'SL_HIT')",
+                "SELECT DISTINCT symbol FROM stock_picks_history WHERE created_at >= ?",
                 (cutoff_7d,),
             ).fetchall()
         }
@@ -2541,6 +2560,10 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
         tech = compute_technical_profile(c["symbol"])
         if not tech or tech["cmp"] <= 5:
             return None
+        # Cross-verify live CMP so stale previous-day chart close never becomes today's entry price
+        live_q = fetch_yahoo_quote_details(f"{c['symbol']}.NS") or fetch_yahoo_quote_details(f"{c['symbol']}.BO")
+        if live_q and float(live_q.get("price") or 0) > 5:
+            tech["cmp"] = round(float(live_q["price"]), 2)
         # Strict A+ High-Conviction Anti-FOMO & Trap Filter (prevents Buy-the-Rumor Sell-the-News)
         if tech["ret_5d"] >= max_ret5d_allowed or tech["rsi14"] >= max_rsi_allowed:
             return None
@@ -2665,9 +2688,10 @@ def build_and_save_daily_fno_pick(conn: sqlite3.Connection) -> dict | None:
         pass
 
     with ThreadPoolExecutor(max_workers=5) as ex:
-        results = list(ex.map(lambda s: _evaluate_fno_budget_symbol(s, vix_val, 15000.0), candidates[:14]))
+        results = list(ex.map(lambda s: _evaluate_fno_budget_symbol(s, vix_val, 15000.0), candidates[:24]))
     valid = [r for r in results if r]
     if not valid:
+        logger.warning("Daily F&O pick returned no qualifying ₹10K-₹15K setup (scanned %d symbols, VIX=%.2f)", min(24, len(candidates)), vix_val)
         return None
     valid.sort(key=lambda x: x["score"], reverse=True)
     best = valid[0]
@@ -4220,7 +4244,7 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
     # 5. Only Daily Top Picks Mode
     if "sirf" in low and ("top" in low or "pick" in low or "daily list" in low):
         update_subscriber_prefs(conn, chat_id, only_top_picks=1)
-        send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 8:50 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
+        send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 9:17 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
         return
 
     # 6. Watchlist Add / Remove
@@ -4393,6 +4417,19 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
             send_newspaper_card(conn, chat_id=chat_id)
         elif text.startswith("/brain"):
             send_ai_brain_dashboard(conn, chat_id)
+        elif text.startswith("/purgepick") and chat_id in ADMIN_CHAT_IDS:
+            parts_p = text.split()
+            if len(parts_p) >= 2:
+                psym = re.sub(r"[^A-Z0-9]", "", parts_p[1].upper())
+                today_p = datetime.now(IST).strftime("%Y-%m-%d")
+                with DB_LOCK:
+                    c1 = conn.execute("DELETE FROM stock_picks_history WHERE symbol = ? AND pick_date = ?", (psym, today_p)).rowcount
+                    c2 = conn.execute("DELETE FROM brain_winning_lessons WHERE symbol = ? AND trade_date = ?", (psym, today_p)).rowcount
+                    c3 = conn.execute("DELETE FROM brain_postmortem_lessons WHERE symbol = ? AND trade_date = ?", (psym, today_p)).rowcount
+                    conn.commit()
+                send_telegram_text(chat_id, f"🧹 Cleaned <b>{psym}</b> ({today_p}): picks={c1}, win_lessons={c2}, pm_lessons={c3}")
+            else:
+                send_telegram_text(chat_id, "Usage: <code>/purgepick UNIMECH</code>")
         elif text.startswith("/fno"):
             b = parse_budget_inr(text)
             if b:
@@ -4448,8 +4485,8 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         broadcast_to_subscribers(conn, [s for s in subs if not s.get("only_top_picks")], f"🌅 <b>PRE-MARKET OUTLOOK ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n{q_txt}{ob}")
         set_state(conn, "last_premarket_date", today_str)
 
-    # 2. 8:50 AM IST Auto Top Picks (Market Open Days) OR Holiday/Weekend Market Fact
-    if 848 <= hhmm <= 859 and get_state(conn, "last_850am_picks_date") != today_str:
+    # 2. 9:17 AM IST Auto Top Picks + Fixed Daily F&O Pick (live post-open prices!) OR Holiday/Weekend Market Fact
+    if 917 <= hhmm <= 929 and get_state(conn, "last_850am_picks_date") != today_str:
         if is_market_open_day(now_ist):
             lb = 60 if now_ist.weekday() == 0 else 36
             build_daily_top_picks(conn, lookback_hours=lb)
@@ -4460,9 +4497,30 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
             set_state(conn, "fact_idx", str(idx + 1))
             broadcast_to_subscribers(
                 conn, subs,
-                f"🏖️ <b>Market Off — Happy Holiday! ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n💡 {MARKET_FACTS[idx]}\n\n⏰ <i>Market open hote hi subah 8:50 AM IST par fresh Top Picks milenge!</i>",
+                f"🏖️ <b>Market Off — Happy Holiday! ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n💡 {MARKET_FACTS[idx]}\n\n⏰ <i>Market open hote hi subah 9:17 AM IST par fresh live Top Picks milenge!</i>",
             )
         set_state(conn, "last_850am_picks_date", today_str)
+
+    # 2a. Live Market Retry for Fixed Daily F&O Pick (9:25 - 9:55 AM IST) if 9:17 AM scan had no live option chain
+    if 925 <= hhmm <= 955 and is_market_open_day(now_ist) and get_state(conn, "last_daily_fno_retry_date") != today_str:
+        with DB_LOCK:
+            has_fno_today = conn.execute("SELECT 1 FROM daily_fno_picks WHERE pick_date = ?", (today_str,)).fetchone()
+        if not has_fno_today:
+            last_fno_try = int(get_state(conn, "last_daily_fno_try_ts", "0") or "0")
+            if int(time.time()) - last_fno_try >= 300:
+                set_state(conn, "last_daily_fno_try_ts", str(int(time.time())))
+                try:
+                    fno_retry = build_and_save_daily_fno_pick(conn)
+                    if fno_retry:
+                        broadcast_to_subscribers(conn, subs, format_daily_fno_pick_card(fno_retry).strip())
+                        set_state(conn, "last_daily_fno_retry_date", today_str)
+                    elif hhmm >= 942:
+                        set_state(conn, "last_daily_fno_retry_date", today_str)
+                        send_admin_only_text("⚠️ <b>Daily F&O Pick Alert:</b> Aaj 9:42 AM tak NSE Option Chain se koi valid ₹10K–₹15K setup nahi mila (cloud IP 403 ya no qualifying contract).")
+                except Exception as exc:
+                    logger.warning("Daily F&O retry error: %s", exc)
+        else:
+            set_state(conn, "last_daily_fno_retry_date", today_str)
 
     # 2b. Live Market Hours (9:15 AM - 3:35 PM IST) Open Picks Outcome Watcher -> Instant Admin Learning Card on Target/SL Hit
     if 915 <= hhmm <= 1535 and is_market_open_day(now_ist):
@@ -4495,8 +4553,8 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
             broadcast_to_subscribers(conn, subs, f"🗓️ <b>MONTHLY EXPIRY RECAP ({now_ist.strftime('%B %Y')})</b>\n━━━━━━━━━━━━━━━━━━\nIs mahine ke sabhi picks ka date-by-date Boom / Target Hit & SL Hit recap dekhna chahte hain?", reply_markup=kb_m)
             set_state(conn, "last_monthly_report_month", mkey)
 
-    # 6. 4:30 PM IST Post-Market FII/DII Wrap
-    if 1628 <= hhmm <= 1645 and is_market_open_day(now_ist) and get_state(conn, "last_postmarket_date") != today_str:
+    # 6. 8:00 PM IST Post-Market FII/DII Wrap (same-day final NSE FII/DII data)
+    if 2000 <= hhmm <= 2015 and is_market_open_day(now_ist) and get_state(conn, "last_postmarket_date") != today_str:
         lines = []
         for lbl, sym in GLOBAL_TICKERS:
             if lbl in ("Nifty 50", "Sensex", "India VIX", "Brent Crude ($)", "USD/INR"):
