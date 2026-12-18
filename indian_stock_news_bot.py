@@ -1630,16 +1630,30 @@ def format_flash_alert(item: dict, a: NewsAnalysis) -> str:
 
 
 def parse_watchlist_entries(wl: str) -> list[tuple[str, str]]:
-    out = []
-    for part in (wl or "").split(","):
+    """Parses watchlists separated by comma, semicolon, or newline; auto-heals 'Name (TICKER)' legacy rows."""
+    out: list[tuple[str, str]] = []
+    seen_syms: set[str] = set()
+    for part in re.split(r"[,;\n]+", wl or ""):
         p = part.strip()
         if not p:
             continue
         if "|" in p:
             n, s = p.split("|", 1)
-            out.append((n.strip(), s.strip().upper()))
+            n, s = n.strip(), s.strip().upper()
+            # Heal legacy 'Name (TICKER)|NAME (TICKER)' entries where s itself contains parens or semicolon
+            m_paren_n = re.match(r"^(.+?)\s*\(([A-Za-z0-9&.\-]{2,20})\)\s*$", n)
+            if m_paren_n:
+                n, s = m_paren_n.group(1).strip(), m_paren_n.group(2).strip().upper()
         else:
-            out.append((p, p.upper()))
+            m_paren = re.match(r"^(.+?)\s*\(([A-Za-z0-9&.\-]{2,20})\)\s*$", p)
+            if m_paren:
+                n, s = m_paren.group(1).strip(), m_paren.group(2).strip().upper()
+            else:
+                n, s = p, re.sub(r"[^A-Z0-9&.\-]", "", p.upper()) or p.upper()
+        if not s or s in seen_syms:
+            continue
+        seen_syms.add(s)
+        out.append((n, s))
     return out
 
 
@@ -1654,13 +1668,19 @@ def matches_watchlist(wl: str, company_name: str, ticker: str, title: str) -> bo
     entries = parse_watchlist_entries(wl)
     if not entries:
         return False
-    blob = f"{company_name} {ticker} {title}".lower()
-    t_up = (ticker or "").upper()
+    blob = f" {company_name} {ticker} {title} ".lower()
+    t_up = (ticker or "").strip().upper()
     for name, sym in entries:
-        if sym and sym == t_up:
+        s_up = (sym or "").strip().upper()
+        if s_up and s_up == t_up:
             return True
-        if name and len(name) >= 3 and name.lower() in blob:
+        if s_up and len(s_up) >= 3 and re.search(rf"\b{re.escape(s_up.lower())}\b", blob):
             return True
+        if name:
+            clean_n = re.sub(r"\b(limited|ltd|india|industries|technologies|solutions|corp|corporation|inc|plc)\b\.?", "", name, flags=re.I).strip()
+            clean_n = re.sub(r"\s+", " ", clean_n).lower()
+            if len(clean_n) >= 4 and clean_n in blob:
+                return True
     return False
 
 
@@ -3595,13 +3615,13 @@ def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -
     fetch its live option chain and append a clean CE/PE trade setup box.
     """
     sym = re.sub(r"[^A-Z0-9&-]", "", (ticker or "").upper())
-    if not sym or abs(impact_score) < 85:
+    if not sym or abs(impact_score) < 80:
         return ""
     # Default daily 5 catalyst follow-ups strictly target ₹10k-₹15k total per lot
     oc = fetch_nse_option_chain(sym, max_budget=15000.0)
     if not oc:
         return ""
-    is_bull = impact_score >= 85
+    is_bull = impact_score >= 80
     pick = oc["best_ce"] if is_bull else oc["best_pe"]
     if not pick:
         return ""
@@ -3655,21 +3675,65 @@ def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> 
     if vix_val < 10.5:
         return None
 
+    # Pro Confidence Score (0-100): blends OI, Writing Delta, EMA20, Momentum & S/R Room (no brittle 5-way AND trap)
+    bull_pts = 0.0
+    bull_tags = []
+    if pcr >= 1.02:
+        bull_pts += 26.0
+        bull_tags.append(f"PCR {pcr}")
+    elif pcr >= 0.90:
+        bull_pts += 12.0
+    if pe_vs_ce > 0:
+        bull_pts += 22.0
+        bull_tags.append(f"Put Writing +{oc['atm_pe_chg']:,}")
+    if spot >= ema20 * 0.995:
+        bull_pts += 20.0
+        bull_tags.append("Spot > EMA20")
+    if spot_pct >= 0.15:
+        bull_pts += 16.0
+        bull_tags.append(f"Momentum {spot_pct:+.1f}%")
+    if spot < res_s:
+        bull_pts += 10.0
+    if vol_r >= 1.15:
+        bull_pts += 10.0
+        bull_tags.append(f"Vol {vol_r:.1f}x")
+
+    bear_pts = 0.0
+    bear_tags = []
+    if pcr <= 0.88:
+        bear_pts += 26.0
+        bear_tags.append(f"PCR {pcr}")
+    elif pcr <= 0.98:
+        bear_pts += 12.0
+    if pe_vs_ce < 0:
+        bear_pts += 22.0
+        bear_tags.append(f"Call Writing +{oc['atm_ce_chg']:,}")
+    if spot <= ema20 * 1.005:
+        bear_pts += 20.0
+        bear_tags.append("Spot < EMA20")
+    if spot_pct <= -0.15:
+        bear_pts += 16.0
+        bear_tags.append(f"Momentum {spot_pct:+.1f}%")
+    if spot > sup_s:
+        bear_pts += 10.0
+    if vol_r >= 1.15:
+        bear_pts += 10.0
+        bear_tags.append(f"Vol {vol_r:.1f}x")
+
     signal = None
     pick = None
     score = 0.0
     reason = ""
-
-    if pcr >= 1.02 and pe_vs_ce >= 0 and spot >= ema20 * 0.995 and spot_pct >= -0.25 and spot < res_s and oc["best_ce"]:
+    if bull_pts >= 55.0 and bull_pts >= bear_pts and oc["best_ce"]:
         signal = "BUY_CE"
         pick = oc["best_ce"]
-        score = (pcr * 28.0) + min(25.0, vol_r * 10.0) + max(0.0, spot_pct * 8.0)
-        reason = f"Bullish OI (PCR {pcr}) + Put Writing (+{oc['atm_pe_chg']:,}) + Spot > EMA20"
-    elif pcr <= 0.88 and pe_vs_ce <= 0 and spot <= ema20 * 1.005 and spot_pct <= 0.25 and spot > sup_s and oc["best_pe"]:
+        score = min(100.0, bull_pts)
+        reason = f"Confidence {score:.0f}/100 • " + " + ".join(bull_tags[:3] or ["Bullish Bias"])
+    elif bear_pts >= 55.0 and bear_pts > bull_pts and oc["best_pe"]:
         signal = "BUY_PE"
         pick = oc["best_pe"]
-        score = ((2.0 - pcr) * 28.0) + min(25.0, vol_r * 10.0) + max(0.0, -spot_pct * 8.0)
-        reason = f"Bearish OI (PCR {pcr}) + Call Writing (+{oc['atm_ce_chg']:,}) + Spot < EMA20"
+        score = min(100.0, bear_pts)
+        reason = f"Confidence {score:.0f}/100 • " + " + ".join(bear_tags[:3] or ["Bearish Bias"])
 
     if not signal or not pick:
         return None
@@ -4362,19 +4426,29 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
         send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 9:17 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
         return
 
-    # 6. Watchlist Add / Remove
+    # 6. Watchlist Add / Remove (supports single OR multi-stock separated by , ; or newline)
     if any(k in low for k in ("watchlist me add", "add karo", "add to watchlist", "watchlist add")):
-        cleaned = re.sub(r"\b(ko|watchlist|me|mein|add|karo|kar|do|to|my|please)\b", "", txt, flags=re.I).strip()
-        res = resolve_indian_stock_via_yahoo(cleaned)
-        if not res:
-            send_telegram_text(chat_id, "⚠️ Stock name clear nahi mila — e.g., <code>HDFC Bank add karo</code>")
-            return
+        cleaned_all = re.sub(r"\b(ko|watchlist|me|mein|add|karo|kar|do|to|my|please)\b", "", txt, flags=re.I).strip()
+        raw_parts = [p.strip() for p in re.split(r"[,;\n]+", cleaned_all) if p.strip()]
         pref = get_subscriber_pref(conn, chat_id)
         entries = parse_watchlist_entries(pref["watchlist"])
-        if not any(s == res[1] for _, s in entries):
-            entries.append(res)
-            update_subscriber_prefs(conn, chat_id, watchlist=",".join(f"{n}|{s}" for n, s in entries))
-        send_telegram_text(chat_id, f"⭐ <b>{html.escape(res[0])}</b> (<code>{res[1]}</code>) Watchlist me add ho gaya!")
+        added: list[tuple[str, str]] = []
+        failed: list[str] = []
+        for rp in raw_parts:
+            res = resolve_indian_stock_via_yahoo(rp)
+            if not res:
+                failed.append(rp)
+                continue
+            if not any(s == res[1] for _, s in entries):
+                entries.append(res)
+            added.append(res)
+        if not added:
+            send_telegram_text(chat_id, "⚠️ Stock name clear nahi mila — e.g., <code>HDFC Bank add karo</code>")
+            return
+        update_subscriber_prefs(conn, chat_id, watchlist=",".join(f"{n}|{s}" for n, s in entries))
+        added_txt = "\n".join(f"• <b>{html.escape(n)}</b> (<code>{s}</code>)" for n, s in added)
+        miss_txt = f"\n\n⚠️ Not matched: {html.escape(', '.join(failed))}" if failed else ""
+        send_telegram_text(chat_id, f"⭐ <b>Watchlist Updated ({len(entries)} stocks total)</b>\n{added_txt}{miss_txt}")
         return
 
     if any(k in low for k in ("watchlist se hata", "remove karo", "hatao", "delete from watchlist")):
@@ -4831,7 +4905,7 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
                     if broadcast_to_subscribers(conn, eligible, alert_text) > 0:
                         alerts_sent += 1
                         # Non-blocking follow-up: send F&O Catalyst Setup separately AFTER instant alert (zero delay, max 5/day)
-                        if abs(a.impact_score) >= 85 and a.market_cap in ("Large Cap", "Mid Cap"):
+                        if abs(a.impact_score) >= 80 and a.market_cap in ("Large Cap", "Mid Cap"):
                             _t_code = a.ticker_or_code
                             _t_score = int(a.impact_score)
                             _t_cat = a.category
