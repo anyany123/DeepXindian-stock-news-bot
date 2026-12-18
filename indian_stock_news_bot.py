@@ -853,6 +853,34 @@ def send_telegram_photo_url(chat_id: str, photo_url: str, caption: str = "") -> 
         return False
 
 
+def edit_telegram_text(chat_id: str, message_id: int | None, text: str, reply_markup: dict | None = None) -> bool:
+    """Edits an existing Telegram message in place (smooth pagination); falls back to sending a new message."""
+    if not message_id or not TELEGRAM_BOT_TOKEN:
+        return send_telegram_text(chat_id, text, reply_markup=reply_markup)
+    payload: dict = {
+        "chat_id": chat_id,
+        "message_id": int(message_id),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText",
+            json=payload,
+            timeout=10,
+        )
+        if r.status_code == 200:
+            return True
+        if "message is not modified" in (r.text or "").lower():
+            return True
+    except Exception:
+        pass
+    return send_telegram_text(chat_id, text, reply_markup=reply_markup)
+
+
 def answer_callback_query(cb_id: str, text: str = "") -> None:
     if not TELEGRAM_BOT_TOKEN or not cb_id:
         return
@@ -3106,29 +3134,65 @@ def send_monthly_report(conn: sqlite3.Connection, chat_id: str | None = None, su
 # Clean Market Newspaper (Zero "Digest" Wording!)
 # ---------------------------------------------------------------------------
 
-def send_newspaper_card(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
+def _get_clean_newspaper_rows(conn: sqlite3.Connection, chat_id: str | None, mode: str) -> list[tuple]:
     cutoff = int(time.time()) - 86400
     with DB_LOCK:
-        total = conn.execute("SELECT COUNT(*) FROM digest_queue WHERE created_at >= ?", (cutoff,)).fetchone()[0]
-        pos = conn.execute("SELECT COUNT(*) FROM digest_queue WHERE created_at >= ? AND score >= 25", (cutoff,)).fetchone()[0]
-        neg = conn.execute("SELECT COUNT(*) FROM digest_queue WHERE created_at >= ? AND score <= -25", (cutoff,)).fetchone()[0]
+        if mode == "pos":
+            rows = conn.execute(
+                "SELECT company_name, ticker, score, summary_hinglish, published_ist, link FROM digest_queue WHERE created_at >= ? AND score >= 25 ORDER BY score DESC, created_at DESC",
+                (cutoff,),
+            ).fetchall()
+        elif mode == "neg":
+            rows = conn.execute(
+                "SELECT company_name, ticker, score, summary_hinglish, published_ist, link FROM digest_queue WHERE created_at >= ? AND score <= -25 ORDER BY score ASC, created_at DESC",
+                (cutoff,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT company_name, ticker, score, summary_hinglish, published_ist, link FROM digest_queue WHERE created_at >= ? ORDER BY ABS(score) DESC, created_at DESC",
+                (cutoff,),
+            ).fetchall()
+
+    if mode == "wl" and chat_id:
+        pref = get_subscriber_pref(conn, chat_id)
+        rows = [r for r in rows if matches_watchlist(pref["watchlist"], r[0], r[1], r[3])]
+
+    cleaned: list[tuple] = []
+    seen_keys: set[str] = set()
+    for r in rows:
+        cname, sym = (r[0] or "").strip(), (r[1] or "").strip()
+        if not cname or cname.lower() in ("not mentioned", "unknown", "n/a", "none", "macro"):
+            continue
+        dedup_k = re.sub(r"[^a-z0-9]", "", (sym if sym.lower() not in ("not mentioned", "n/a", "none", "") else cname).lower())[:14]
+        if dedup_k and dedup_k in seen_keys:
+            continue
+        if dedup_k:
+            seen_keys.add(dedup_k)
+        cleaned.append(r)
+    return cleaned
+
+
+def send_newspaper_card(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
+    total = len(_get_clean_newspaper_rows(conn, chat_id, "all"))
+    pos = len(_get_clean_newspaper_rows(conn, chat_id, "pos"))
+    neg = len(_get_clean_newspaper_rows(conn, chat_id, "neg"))
     today_lbl = datetime.now(IST).strftime("%d %b %Y")
     msg = (
         f"📰 <b>DEEPX MARKET NEWSPAPER ({today_lbl})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"Pichle 24 ghante me <b>{total}</b> verified market news record hui hain:\n"
+        f"Pichle 24 ghante me <b>{total}</b> unique verified market news hain:\n"
         f"🟢 Bullish: <b>{pos}</b> | 🔴 Bearish / Risk: <b>{neg}</b>\n\n"
-        f"Kaunsa edition padhna hai?"
+        f"Kaunsa edition padhna hai? <i>(Har edition me Next/Prev page button milega!)</i>"
     )
     kb = {
         "inline_keyboard": [
             [
-                {"text": f"📰 All Top News ({total})", "callback_data": "news:all"},
-                {"text": f"🟢 Bullish Only ({pos})", "callback_data": "news:pos"},
+                {"text": f"📰 All News ({total})", "callback_data": "news:all:1"},
+                {"text": f"🟢 Bullish Only ({pos})", "callback_data": "news:pos:1"},
             ],
             [
-                {"text": f"🔴 Bearish / Red Flags ({neg})", "callback_data": "news:neg"},
-                {"text": "⭐ Watchlist News", "callback_data": "news:wl"},
+                {"text": f"🔴 Bearish / Red Flags ({neg})", "callback_data": "news:neg:1"},
+                {"text": "⭐ Watchlist News", "callback_data": "news:wl:1"},
             ],
         ]
     }
@@ -3139,34 +3203,85 @@ def send_newspaper_card(conn: sqlite3.Connection, chat_id: str | None = None, su
         broadcast_to_subscribers(conn, target_subs, msg, reply_markup=kb)
 
 
-def send_filtered_newspaper(conn: sqlite3.Connection, chat_id: str, mode: str) -> None:
-    cutoff = int(time.time()) - 86400
-    pref = get_subscriber_pref(conn, chat_id)
-    with DB_LOCK:
-        if mode == "pos":
-            rows = conn.execute("SELECT company_name, ticker, score, summary_hinglish, published_ist, link FROM digest_queue WHERE created_at >= ? AND score >= 25 ORDER BY score DESC LIMIT 12", (cutoff,)).fetchall()
-            title = "🟢 BULLISH STOCK NEWSPAPER (24h)"
-        elif mode == "neg":
-            rows = conn.execute("SELECT company_name, ticker, score, summary_hinglish, published_ist, link FROM digest_queue WHERE created_at >= ? AND score <= -25 ORDER BY score ASC LIMIT 12", (cutoff,)).fetchall()
-            title = "🔴 BEARISH & RED FLAGS NEWSPAPER (24h)"
+def _build_newspaper_pages(rows: list[tuple], title: str, max_chars: int = 3650) -> list[tuple[str, int, int]]:
+    """Dynamically packs as many COMPLETE news items as fit per Telegram message (no fixed cap, no mid-word/tag cuts)."""
+    total_items = len(rows)
+    if total_items == 0:
+        return []
+    raw_pages: list[tuple[list[str], int, int]] = []
+    cur_items: list[str] = []
+    cur_len = 0
+    page_start = 1
+    reserve_header = len(title) + 140
+
+    for idx, (cname, sym, sc, summ, _pub, lnk) in enumerate(rows, 1):
+        cn_clean = (cname or "").strip()
+        sym_clean = (sym or "").strip()
+        s_txt = re.sub(r"\s+", " ", (summ or "").strip())
+        # Keep FULL complete summary — never cut mid-sentence!
+        dot = "🟢" if sc >= 0 else "🔴"
+        ln = f' <a href="{html.escape(lnk, quote=True)}">[Link]</a>' if lnk else ""
+        sym_lbl = f"<code>{html.escape(sym_clean)}</code> | " if sym_clean and sym_clean.lower() not in ("not mentioned", "n/a", "none") else ""
+        item_html = f"{dot} <b>{html.escape(cn_clean)}</b> ({sym_lbl}<b>{sc:+d}</b>)\n   {html.escape(s_txt)}{ln}"
+
+        add_len = len(item_html) + (2 if cur_items else 0)
+        if cur_items and (reserve_header + cur_len + add_len > max_chars):
+            raw_pages.append((cur_items, page_start, idx - 1))
+            cur_items = [item_html]
+            cur_len = len(item_html)
+            page_start = idx
         else:
-            rows = conn.execute("SELECT company_name, ticker, score, summary_hinglish, published_ist, link FROM digest_queue WHERE created_at >= ? ORDER BY ABS(score) DESC LIMIT 14", (cutoff,)).fetchall()
-            title = "📰 TODAY'S MARKET NEWSPAPER (24h)"
+            cur_items.append(item_html)
+            cur_len += add_len
 
-    if mode == "wl":
-        title = "⭐ WATCHLIST STOCK NEWSPAPER (24h)"
-        rows = [r for r in rows if matches_watchlist(pref["watchlist"], r[0], r[1], r[3])]
+    if cur_items:
+        raw_pages.append((cur_items, page_start, total_items))
 
+    total_pages = len(raw_pages)
+    final_pages: list[tuple[str, int, int]] = []
+    for p_num, (items_list, p_start, p_end) in enumerate(raw_pages, 1):
+        header = (
+            f"<b>{title}</b>\n"
+            f"📄 <b>Page {p_num}/{total_pages}</b> • Showing <b>{p_start}–{p_end}</b> of <b>{total_items}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n\n"
+        )
+        final_pages.append((header + "\n\n".join(items_list), p_start, p_end))
+    return final_pages
+
+
+def send_filtered_newspaper(conn: sqlite3.Connection, chat_id: str, mode: str, page: int = 1, message_id: int | None = None) -> None:
+    titles = {
+        "pos": "🟢 BULLISH STOCK NEWSPAPER (24h)",
+        "neg": "🔴 BEARISH & RED FLAGS NEWSPAPER (24h)",
+        "wl": "⭐ WATCHLIST STOCK NEWSPAPER (24h)",
+        "all": "📰 TODAY'S MARKET NEWSPAPER (24h)",
+    }
+    title = titles.get(mode, titles["all"])
+    rows = _get_clean_newspaper_rows(conn, chat_id, mode)
     if not rows:
-        send_telegram_text(chat_id, f"📰 <b>{title}</b>\n\nPichle 24 ghante me is filter par koi news nahi mili.")
+        kb_back = {"inline_keyboard": [[{"text": "📰 Back to Editions", "callback_data": "menu:newspaper"}]]}
+        edit_telegram_text(chat_id, message_id, f"<b>{title}</b>\n\nPichle 24 ghante me is filter par koi verified news nahi mili.", reply_markup=kb_back)
         return
 
-    lines = []
-    for cname, sym, sc, summ, pub, lnk in rows:
-        dot = "🟢" if sc >= 0 else "🔴"
-        ln = f" <a href=\"{html.escape(lnk)}\">[Link]</a>" if lnk else ""
-        lines.append(f"{dot} <b>{html.escape(cname)}</b> (<code>{html.escape(sym)}</code> | <b>{sc:+d}</b>)\n   {html.escape(summ[:150])}{ln}")
-    send_telegram_text(chat_id, f"<b>{title}</b>\n━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(lines)[:3800])
+    pages = _build_newspaper_pages(rows, title)
+    total_pages = len(pages)
+    page = max(1, min(total_pages, int(page)))
+    text_out, _p_start, _p_end = pages[page - 1]
+
+    nav_row: list[dict] = []
+    if page > 1:
+        nav_row.append({"text": "⬅️ Prev", "callback_data": f"news:{mode}:{page - 1}"})
+    nav_row.append({"text": f"📄 {page}/{total_pages}", "callback_data": "noop"})
+    if page < total_pages:
+        nav_row.append({"text": "Next ➡️", "callback_data": f"news:{mode}:{page + 1}"})
+
+    kb = {
+        "inline_keyboard": [
+            nav_row,
+            [{"text": "📰 Back to Editions", "callback_data": "menu:newspaper"}],
+        ]
+    }
+    edit_telegram_text(chat_id, message_id, text_out, reply_markup=kb)
 
 
 # ---------------------------------------------------------------------------
@@ -4367,8 +4482,17 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
                 send_monthly_report(conn, chat_id=chat_id)
             elif data == "perf:monthly_no":
                 send_telegram_text(chat_id, "👍 Thik hai — jab dekhna ho tab <b>📊 Performance Hub</b> se dekh sakte hain.")
+            elif data == "noop":
+                continue
             elif data.startswith("news:"):
-                send_filtered_newspaper(conn, chat_id, data.split(":", 1)[1])
+                parts_n = data.split(":")
+                n_mode = parts_n[1] if len(parts_n) >= 2 else "all"
+                try:
+                    n_page = int(parts_n[2]) if len(parts_n) >= 3 else 1
+                except ValueError:
+                    n_page = 1
+                cb_msg_id = cb.get("message", {}).get("message_id")
+                send_filtered_newspaper(conn, chat_id, n_mode, page=n_page, message_id=cb_msg_id if len(parts_n) >= 3 else None)
             elif data.startswith("scan:"):
                 run_scanner_action(conn, chat_id, data.split(":", 1)[1])
             elif data == "pref:mode_default65":
@@ -4522,6 +4646,64 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         else:
             set_state(conn, "last_daily_fno_retry_date", today_str)
 
+    # 2a-2. Intraday F&O Opportunity Desk (9:30 AM - 2:55 PM IST): scans liquid F&O universe every ~45 min so up to 5 real ₹10K-₹15K setups fire/day
+    if 930 <= hhmm <= 1455 and is_market_open_day(now_ist):
+        fno_count_k = f"fno_cat_count:{today_str}"
+        fno_last_scan_k = f"fno_desk_last_ts:{today_str}"
+        fno_used = int(get_state(conn, fno_count_k, "0") or "0")
+        fno_last_ts = int(get_state(conn, fno_last_scan_k, "0") or "0")
+        if fno_used < 5 and (int(time.time()) - fno_last_ts >= 2700):
+            set_state(conn, fno_last_scan_k, str(int(time.time())))
+            def _run_intraday_fno_desk(_subs=list(subs), _today=today_str, _ck=fno_count_k):
+                try:
+                    sent_k = f"fno_sent_syms:{_today}"
+                    already_sent = {x.strip().upper() for x in (get_state(conn, sent_k, "") or "").split(",") if x.strip()}
+                    q_vix = fetch_yahoo_quote_details("^INDIAVIX")
+                    vix_val = float(q_vix["price"]) if q_vix else 13.5
+                    pool = [s for s in FNO_SCAN_UNIVERSE if s.upper() not in already_sent and s.upper() != "SENSEX"]
+                    with ThreadPoolExecutor(max_workers=5) as ex:
+                        res_list = list(ex.map(lambda s: _evaluate_fno_budget_symbol(s, vix_val, 15000.0), pool[:24]))
+                    valid = [r for r in res_list if r]
+                    if not valid:
+                        warn_k = f"fno_desk_warned:{_today}"
+                        if get_state(conn, warn_k, "0") != "1" and datetime.now(IST).hour >= 11:
+                            set_state(conn, warn_k, "1")
+                            send_admin_only_text("⚠️ <b>F&O Desk Diagnostic:</b> Abhi tak live NSE Option Chain se koi qualifying ₹10K–₹15K setup nahi mila (check /fno 15000 — agar error aaye to NSE cloud IP block hai).")
+                        return
+                    valid.sort(key=lambda x: x["score"], reverse=True)
+                    best = valid[0]
+                    oc = best["oc"]
+                    pick = best["pick"]
+                    sym = best["symbol"]
+                    opt_type = "CE" if best["signal"] == "BUY_CE" else "PE"
+                    ltp = float(pick["ltp"])
+                    lot = int(oc["lot"])
+                    lot_cost = float(pick["cost"])
+                    tech_i = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
+                    lvls_i = _compute_dynamic_option_levels(float(best["spot"]), float(pick["strike"]), opt_type, ltp, float(oc["sup_strike"]), float(oc["res_strike"]), tech=tech_i)
+                    with DB_LOCK:
+                        u_now = int(get_state(conn, _ck, "0") or "0")
+                        if u_now >= 5:
+                            return
+                        set_state(conn, _ck, str(u_now + 1))
+                        already_sent.add(sym.upper())
+                        set_state(conn, sent_k, ",".join(sorted(already_sent)))
+                    icon = "🟢" if opt_type == "CE" else "🔴"
+                    msg = (
+                        f"🎯 <b>INTRADAY F&O SETUP ({u_now + 1}/5 Today • Exp {oc['expiry']})</b>\n"
+                        f"━━━━━━━━━━━━━━━━━━\n"
+                        f"{icon} <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{best['spot']:,.1f} | <b>PCR:</b> {oc['pcr']}\n"
+                        f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Live):</b> ₹{lot_cost:,.0f} (₹10K–₹15K ✅)\n"
+                        f"🛑 <b>Strict Option SL:</b> ₹{lvls_i['sl_p']:,.1f} ({lvls_i['sl_pct']}%) • <b>Spot SL:</b> ₹{lvls_i['spot_sl']:,.1f}\n"
+                        f"🎯 <b>Target 1:</b> ₹{lvls_i['t1_p']:,.1f} (+{lvls_i['t1_pct']}%) | <b>Target 2:</b> ₹{lvls_i['t2_p']:,.1f} (+{lvls_i['t2_pct']}%)\n"
+                        f"📈 <b>Setup:</b> {lvls_i['pattern']} • {html.escape(best['reason'])}\n"
+                        f"⚠️ <i>SEBI Warning: Live OI + chart setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
+                    )
+                    broadcast_to_subscribers(conn, _subs, msg)
+                except Exception as exc:
+                    logger.warning("Intraday F&O Desk error: %s", exc)
+            threading.Thread(target=_run_intraday_fno_desk, daemon=True).start()
+
     # 2b. Live Market Hours (9:15 AM - 3:35 PM IST) Open Picks Outcome Watcher -> Instant Admin Learning Card on Target/SL Hit
     if 915 <= hhmm <= 1535 and is_market_open_day(now_ist):
         last_watch_ts = int(get_state(conn, "last_live_pick_watch_ts", "0") or "0")
@@ -4668,6 +4850,10 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
                                         if used_now >= 5:
                                             return
                                         set_state(conn, today_k, str(used_now + 1))
+                                        sk_day = f"fno_sent_syms:{datetime.now(IST).strftime('%Y-%m-%d')}"
+                                        prev_s = {x.strip().upper() for x in (get_state(conn, sk_day, "") or "").split(",") if x.strip()}
+                                        prev_s.add(re.sub(r"[^A-Z0-9&-]", "", (t_code or "").upper()))
+                                        set_state(conn, sk_day, ",".join(sorted(prev_s)))
                                     followup_msg = f"🎯 <b>F&O CALL/PUT FOLLOW-UP ({used_now + 1}/5 Today)</b>" + fno_box
                                     broadcast_to_subscribers(conn, t_subs, followup_msg)
                                 except Exception as exc:
