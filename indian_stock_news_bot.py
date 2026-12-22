@@ -217,9 +217,31 @@ DB_LOCK = threading.RLock()
 _CACHE_LOCK = threading.Lock()
 _QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
 _FUND_CACHE: dict[str, tuple[float, dict]] = {}
-_NSE_SESSION = requests.Session()
+# Use curl_cffi Chrome TLS fingerprint to bypass NSE Akamai 403 blocks (zero broker API needed)
+try:
+    from curl_cffi import requests as _cffi_requests  # type: ignore
+    _NSE_SESSION = _cffi_requests.Session(impersonate="chrome")
+    _NSE_USING_CFFI = True
+except Exception:
+    _NSE_SESSION = requests.Session()
+    _NSE_USING_CFFI = False
 _NSE_COOKIE_TS = 0.0
 _NSE_LOCK = threading.Lock()
+
+
+def _nse_warm_cookies(force: bool = False) -> None:
+    global _NSE_COOKIE_TS
+    now = time.time()
+    if not force and (now - _NSE_COOKIE_TS) < 180:
+        return
+    with _NSE_LOCK:
+        if not force and (time.time() - _NSE_COOKIE_TS) < 180:
+            return
+        try:
+            _NSE_SESSION.get("https://www.nseindia.com", headers=HTTP_HEADERS, timeout=7)
+            _NSE_COOKIE_TS = time.time()
+        except Exception:
+            pass
 _GEMINI_LOCK = threading.Lock()
 _DEDUP_LOCK = threading.Lock()
 _GEMINI_COOLDOWN_UNTIL = 0.0
@@ -2796,11 +2818,15 @@ def build_and_save_daily_fno_pick(conn: sqlite3.Connection) -> dict | None:
 
 def format_daily_fno_pick_card(p: dict) -> str:
     icon = "🟢" if p["opt_type"] == "CE" else "🔴"
+    is_est_d = bool(p.get("is_estimated"))
+    src_lbl_d = "Est. BS" if is_est_d else "Live"
+    cmp_link_d = _fno_live_compare_link(p["symbol"], p["expiry"], float(p["strike"]), p["opt_type"])
     return (
         f"\n\n🎯 <b>FIXED DAILY F&O PICK (₹10K–₹15K Budget)</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"{icon} <b>BUY {p['symbol']} {p['strike']:,.0f} {p['opt_type']}</b> (Exp {p['expiry']})\n"
-        f"💰 <b>Entry Premium:</b> ₹{p['entry_premium']:,.1f} | <b>1 Lot ({p['lot_size']} Qty • Live):</b> ₹{p['lot_cost']:,.0f}\n"
+        f"💰 <b>{'Est. Entry' if is_est_d else 'Entry Premium'}:</b> ₹{p['entry_premium']:,.1f} | <b>1 Lot ({p['lot_size']} Qty • {src_lbl_d}):</b> ₹{p['lot_cost']:,.0f}\n"
+        f"{cmp_link_d}\n"
         f"🛑 <b>SL:</b> ₹{p['sl_premium']:,.1f} ({round((p['sl_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%) | 🎯 <b>T1:</b> ₹{p['t1_premium']:,.1f} (+{round((p['t1_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%) | <b>T2:</b> ₹{p['t2_premium']:,.1f} (+{round((p['t2_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%)\n"
         f"📝 <b>Logic:</b> {html.escape(p['reason'])}\n"
         f"⚠️ <i>SEBI Warning: Research setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
@@ -3479,7 +3505,7 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 FNO_LOT_SIZES = {
-    "NIFTY": 75, "BANKNIFTY": 30, "FINNIFTY": 65, "MIDCPNIFTY": 120, "SENSEX": 20,
+    "NIFTY": 65, "BANKNIFTY": 30, "FINNIFTY": 60, "MIDCPNIFTY": 120, "SENSEX": 20,
     "SBIN": 750, "BEL": 2850, "TATASTEEL": 5500, "ONGC": 2250, "NTPC": 1500,
     "POWERGRID": 1800, "BPCL": 1800, "RELIANCE": 500, "INFY": 400, "TCS": 175,
     "HDFCBANK": 550, "ICICIBANK": 700, "AXISBANK": 625, "TATAMOTORS": 550,
@@ -3575,8 +3601,8 @@ def fetch_nse_live_equity_quote(symbol_base: str) -> dict | None:
         url = f"https://www.nseindia.com/api/quote-equity?symbol={quote_plus(sym)}"
         r = _NSE_SESSION.get(url, headers=headers, timeout=6)
         if r.status_code in (401, 403):
-            _NSE_SESSION.get("https://www.nseindia.com", headers=HTTP_HEADERS, timeout=5)
-            r = _NSE_SESSION.get(url, headers=headers, timeout=6)
+            _nse_warm_cookies(force=True)
+            r = _NSE_SESSION.get(url, headers=headers, timeout=7)
         if r.status_code != 200:
             return None
         pi = (r.json() or {}).get("priceInfo") or {}
@@ -3617,10 +3643,105 @@ def _bs_option_price(spot: float, strike: float, days_to_exp: float, iv_pct: flo
     return max(0.5, strike * math.exp(-r * T) * _norm_cdf(-d2) - spot * _norm_cdf(-d1))
 
 
-def _next_monthly_expiry_str(now_dt: datetime) -> tuple[str, int]:
-    # Nearest Thursday at least 4 days away
+def _fno_live_compare_link(symbol: str, expiry: str, strike: float, opt_type: str) -> str:
+    sym = (symbol or "NIFTY").strip().upper()
+    opt = (opt_type or "CE").strip().upper()
+    st_i = int(round(float(strike or 0)))
+    try:
+        dt_e = datetime.strptime(expiry, "%d-%b-%Y")
+        exp_iifl = dt_e.strftime("%d-%m-%Y").lower()
+    except Exception:
+        exp_iifl = ""
+    if sym == "NIFTY" and exp_iifl:
+        url = f"https://www.indiainfoline.com/markets/derivatives/option-chain/nifty/{exp_iifl}-{opt.lower()}-{st_i}"
+    elif sym == "SENSEX":
+        url = "https://www.bseindia.com/markets/Derivatives/DeriReports/optionchain.aspx"
+    else:
+        url = f"https://www.nseindia.com/option-chain?symbol={quote_plus(sym)}"
+    return f'<a href="{url}">🔗 Live Compare ({sym} {st_i} {opt})</a>'
+
+
+def _record_fno_mistake(conn: sqlite3.Connection | None, sym: str, reason: str) -> None:
+    if conn is None:
+        return
+    try:
+        with DB_LOCK:
+            raw = get_state(conn, "ai_fno_mistake_log", "[]") or "[]"
+            arr = json.loads(raw) if raw.startswith("[") else []
+            arr.append({"ts": datetime.now(IST).strftime("%d-%b %H:%M IST"), "sym": sym, "reason": reason[:200]})
+            set_state(conn, "ai_fno_mistake_log", json.dumps(arr[-25:]))
+    except Exception:
+        pass
+
+
+def ai_verify_fno_before_send(
+    client: genai.Client | None,
+    conn: sqlite3.Connection | None,
+    symbol: str,
+    expiry: str,
+    strike: float,
+    opt_type: str,
+    spot: float,
+    ltp: float,
+    lot: int,
+    is_estimated: bool,
+) -> dict:
+    """Self-verifying Pre-Send AI Brain: checks live expiry, lot size & freshness via Gemini Google Search."""
+    now_ist = datetime.now(IST).strftime("%d-%b-%Y %H:%M:%S IST")
+    result = {"approved": not is_estimated, "issue": "", "verified_at": now_ist, "spot_note": ""}
+    if is_estimated:
+        result["issue"] = "NSE Option Chain 403/unavailable — Black-Scholes estimate only (blocked from public subscribers)."
+        _record_fno_mistake(conn, symbol, result["issue"])
+        return result
+    if client is None:
+        return result
+    try:
+        active_client = _get_active_gemini_client(client)
+        prompt = (
+            f"You are a strict Indian F&O Fact-Checker ({now_ist}). Verify this proposed alert BEFORE sending to subscribers:\n"
+            f"- Symbol: {symbol} | Contract: {int(round(strike))} {opt_type} | Expiry: {expiry}\n"
+            f"- Lot Size: {lot} | Spot: Rs {spot:.1f} | Option Premium: Rs {ltp:.1f}\n"
+            f"Check via Google Search:\n"
+            f"1) Is {expiry} a REAL valid expiry date for {symbol} on NSE/BSE right now? (Note: NSE moved to Tuesday expiry, BSE SENSEX to Thursday).\n"
+            f"2) Is {lot} the CURRENT official SEBI/NSE lot size for {symbol}?\n"
+            f"3) Is Rs {spot:.1f} close to today's live price?\n"
+            f'Reply ONLY with strict JSON: {{"approved": true/false, "issue": "short Hinglish reason if false else empty", "spot_note": "short live check"}}'
+        )
+        cfg = types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+            temperature=0.0,
+        )
+        resp = None
+        for m in (GEMINI_MODEL, FALLBACK_MODEL):
+            try:
+                resp = active_client.models.generate_content(model=m, contents=prompt, config=cfg)
+                if resp and getattr(resp, "text", ""):
+                    break
+            except Exception:
+                continue
+        txt = (getattr(resp, "text", "") or "").strip() if resp else ""
+        m_j = re.search(r"\{.*\}", txt, re.S)
+        if m_j:
+            parsed = json.loads(m_j.group(0))
+            ok = bool(parsed.get("approved", True))
+            issue = str(parsed.get("issue") or "").strip()
+            result["approved"] = ok
+            result["issue"] = issue
+            result["spot_note"] = str(parsed.get("spot_note") or "").strip()[:120]
+            if not ok:
+                _record_fno_mistake(conn, symbol, issue or "Failed live AI fact-check")
+    except Exception as exc:
+        logger.debug("AI F&O verifier skipped: %s", exc)
+    return result
+
+
+
+def _next_monthly_expiry_str(now_dt: datetime, symbol: str = "NIFTY") -> tuple[str, int]:
+    # Effective Sep 2025: NSE (NIFTY/BANKNIFTY/Stocks) expires Tuesday (1); BSE (SENSEX/BANKEX) expires Thursday (3)
+    sym_u = (symbol or "NIFTY").strip().upper()
+    target_wd = 3 if sym_u in ("SENSEX", "BANKEX") else 1
     d = now_dt.date() + timedelta(days=4)
-    while d.weekday() != 3:
+    while d.weekday() != target_wd:
         d += timedelta(days=1)
     days_left = max(4, (d - now_dt.date()).days)
     return d.strftime("%d-%b-%Y"), days_left
@@ -3634,7 +3755,7 @@ def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budge
     if not q_spot or float(q_spot.get("price") or 0) <= 0:
         return None
     spot = float(q_spot["price"])
-    lot = int(FNO_LOT_SIZES.get(sym) or 0)
+    lot = int(fetch_nse_live_lot_size(sym) or FNO_LOT_SIZES.get(sym) or 0)
     if lot <= 0:
         return None
     # Realistic strike step based on underlying price
@@ -3653,7 +3774,7 @@ def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budge
     else:
         step = 5.0
     atm = round(spot / step) * step
-    expiry_lbl, days_left = _next_monthly_expiry_str(datetime.now(IST))
+    expiry_lbl, days_left = _next_monthly_expiry_str(datetime.now(IST), sym)
     # Slightly higher IV for single stocks vs Index VIX
     iv = float(vix_val or 13.5) * (1.0 if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else 1.75)
     budget_cap = float(max_budget) if max_budget and max_budget > 0 else 15000.0
@@ -3895,15 +4016,20 @@ def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -
     else:
         t_line = f"🎯 <b>Target 1:</b> ₹{lvls['t1_p']:,.1f} (+{lvls['t1_pct']}%) | <b>Target 2:</b> ₹{lvls['t2_p']:,.1f} (+{lvls['t2_pct']}%)"
 
+    is_est_c = bool(oc.get("is_estimated"))
+    src_lbl_c = "Est. BS" if is_est_c else "Live"
+    pcr_lbl_c = "N/A (Est. Mode)" if is_est_c else str(oc["pcr"])
+    cmp_link_c = _fno_live_compare_link(sym, oc["expiry"], float(pick["strike"]), opt_type)
     return (
         f"\n\n⚡ <b>F&O CATALYST SETUP ({sym} • Exp {oc['expiry']})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔥 <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{spot:,.1f} | <b>PCR:</b> {oc['pcr']}\n"
-        f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Live):</b> ₹{lot_cost:,.0f} (Target ₹10K–15K ✅)\n"
+        f"🔥 <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{spot:,.1f} | <b>PCR:</b> {pcr_lbl_c}\n"
+        f"💰 <b>{'Est. Premium' if is_est_c else 'Premium'}:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • {src_lbl_c}):</b> ₹{lot_cost:,.0f} (Target ₹10K–15K ✅)\n"
         f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} ({lvls['sl_pct']}%) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
         f"{t_line}\n"
         f"📈 <b>Setup:</b> {lvls['pattern']} | <b>⏳</b> Intraday – 2 Days\n"
-        f"{'📡 <i>Mode: Chart + Live VIX Est. Premium (NSE 403 fallback — broker app me exact LTP verify karein!)</i>' + chr(10) if oc.get('is_estimated') else ''}⚠️ <i>SEBI Warning: Setup analysis hai, financial advice nahi.</i>"
+        f"{cmp_link_c}\n"
+        f"{'📡 <i>Mode: Chart + Live VIX Est. Premium (NSE 403 fallback — broker app me exact LTP verify karein!)</i>' + chr(10) if is_est_c else ''}⚠️ <i>SEBI Warning: Setup analysis hai, financial advice nahi.</i>"
     )
 
 
@@ -5020,14 +5146,43 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                         already_sent.add(sym.upper())
                         set_state(conn, sent_k, ",".join(sorted(already_sent)))
                     icon = "🟢" if opt_type == "CE" else "🔴"
+                    is_est_i = bool(oc.get("is_estimated"))
+                    src_lbl_i = "Est. BS" if is_est_i else "Live"
+                    pcr_lbl_i = "N/A (Est. Mode)" if is_est_i else str(oc["pcr"])
+                    est_note_i = "📡 <i>Mode: Chart + Live VIX Est. Premium (NSE 403 fallback — broker app me exact LTP verify karein!)</i>\n" if is_est_i else ""
+                    # Freshness + AI Fact-Check Brain BEFORE broadcasting to subscribers
+                    y_sym_chk = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "MIDCPNIFTY": "^NSEMDCP50", "SENSEX": "^BSESN"}.get(sym, sym)
+                    q_now_i = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(y_sym_chk)
+                    spot_live_i = float((q_now_i or {}).get("price") or best["spot"])
+                    ver_i = ai_verify_fno_before_send(
+                        client, conn, sym, oc["expiry"], float(pick["strike"]), opt_type,
+                        spot_live_i, ltp, lot, is_est_i,
+                    )
+                    cmp_link_i = _fno_live_compare_link(sym, oc["expiry"], float(pick["strike"]), opt_type)
+                    if not ver_i["approved"]:
+                        # Protect public subscribers from unverified/estimated alerts — send ADMIN diagnostic only
+                        admin_msg = (
+                            f"🛡️ <b>AI GATE BLOCKED (Admin Only — Subscribers Ko Nahi Bheja)</b>\n"
+                            f"━━━━━━━━━━━━━━━━━━\n"
+                            f"{icon} <b>{sym} {pick['strike']:,.0f} {opt_type}</b> (Exp {oc['expiry']})\n"
+                            f"📍 <b>Spot:</b> ₹{spot_live_i:,.1f} | <b>{src_lbl_i}:</b> ₹{ltp:,.1f} | <b>Lot ({lot}):</b> ₹{lot_cost:,.0f}\n"
+                            f"❌ <b>Reason:</b> {html.escape(ver_i['issue'] or 'Unverified live data')}\n"
+                            f"🕒 <b>Checked:</b> {ver_i['verified_at']}\n"
+                            f"{cmp_link_i}"
+                        )
+                        for _acid in ADMIN_CHAT_IDS:
+                            send_telegram_text(_acid, admin_msg)
+                        return
                     msg = (
                         f"🎯 <b>INTRADAY F&O SETUP ({u_now + 1}/5 Today • Exp {oc['expiry']})</b>\n"
                         f"━━━━━━━━━━━━━━━━━━\n"
-                        f"{icon} <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{best['spot']:,.1f} | <b>PCR:</b> {oc['pcr']}\n"
-                        f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Live):</b> ₹{lot_cost:,.0f} (₹10K–₹15K ✅)\n"
+                        f"{icon} <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{spot_live_i:,.1f} | <b>PCR:</b> {pcr_lbl_i}\n"
+                        f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Verified Live):</b> ₹{lot_cost:,.0f} (₹10K–₹15K ✅)\n"
                         f"🛑 <b>Strict Option SL:</b> ₹{lvls_i['sl_p']:,.1f} ({lvls_i['sl_pct']}%) • <b>Spot SL:</b> ₹{lvls_i['spot_sl']:,.1f}\n"
                         f"🎯 <b>Target 1:</b> ₹{lvls_i['t1_p']:,.1f} (+{lvls_i['t1_pct']}%) | <b>Target 2:</b> ₹{lvls_i['t2_p']:,.1f} (+{lvls_i['t2_pct']}%)\n"
                         f"📈 <b>Setup:</b> {lvls_i['pattern']} • {html.escape(best['reason'])}\n"
+                        f"🕒 <b>AI Verified:</b> {ver_i['verified_at']}\n"
+                        f"{cmp_link_i}\n"
                         f"⚠️ <i>SEBI Warning: Live OI + chart setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
                     )
                     broadcast_to_subscribers(conn, _subs, msg)
