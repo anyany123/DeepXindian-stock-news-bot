@@ -473,6 +473,37 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
     )
     conn.execute(
         """
+        CREATE TABLE IF NOT EXISTS fno_calls_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            call_date TEXT,
+            source_type TEXT,
+            symbol TEXT,
+            strike REAL,
+            opt_type TEXT,
+            expiry TEXT,
+            lot_size INTEGER,
+            spot_entry REAL,
+            entry_premium REAL,
+            sl_premium REAL,
+            t1_premium REAL,
+            t2_premium REAL,
+            pattern TEXT,
+            reason TEXT,
+            is_estimated INTEGER DEFAULT 0,
+            gate_status TEXT DEFAULT 'LIVE_SENT',
+            status TEXT DEFAULT 'OPEN',
+            close_premium REAL DEFAULT 0,
+            max_high_premium REAL DEFAULT 0,
+            pnl_pct REAL DEFAULT 0,
+            max_high_pct REAL DEFAULT 0,
+            pnl_inr REAL DEFAULT 0,
+            lesson TEXT DEFAULT '',
+            created_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS bulk_deal_alerts (
             deal_key TEXT PRIMARY KEY,
             trade_date TEXT,
@@ -2807,6 +2838,12 @@ def build_and_save_daily_fno_pick(conn: sqlite3.Connection) -> dict | None:
             (today_str, best["symbol"], float(pick["strike"]), opt_type, oc["expiry"], int(oc["lot"]), float(best["spot"]), ltp, lot_cost, sl_p, t1_p, t2_p, best["reason"], ltp, ltp, now_ts),
         )
         conn.commit()
+    log_fno_call(
+        conn, "DAILY", best["symbol"], float(pick["strike"]), opt_type, oc["expiry"], int(oc["lot"]),
+        float(best["spot"]), ltp, sl_p, t1_p, t2_p, pattern=lvls_d.get("pattern", "Daily F&O"),
+        reason=best["reason"], is_estimated=bool(oc.get("is_estimated")),
+        gate_status="ADMIN_DIAGNOSTIC" if oc.get("is_estimated") else "LIVE_SENT",
+    )
 
     return {
         "pick_date": today_str, "symbol": best["symbol"], "strike": float(pick["strike"]), "opt_type": opt_type,
@@ -2828,7 +2865,7 @@ def format_daily_fno_pick_card(p: dict) -> str:
         f"💰 <b>{'Est. Entry' if is_est_d else 'Entry Premium'}:</b> ₹{p['entry_premium']:,.1f} | <b>1 Lot ({p['lot_size']} Qty • {src_lbl_d}):</b> ₹{p['lot_cost']:,.0f}\n"
         f"{cmp_link_d}\n"
         f"🛑 <b>SL:</b> ₹{p['sl_premium']:,.1f} ({round((p['sl_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%) | 🎯 <b>T1:</b> ₹{p['t1_premium']:,.1f} (+{round((p['t1_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%) | <b>T2:</b> ₹{p['t2_premium']:,.1f} (+{round((p['t2_premium']-p['entry_premium'])/max(0.1,p['entry_premium'])*100)}%)\n"
-        f"📝 <b>Logic:</b> {html.escape(p['reason'])}\n"
+        f"{'🟢 <b>Kyu Bullish lagta hai:</b>' if p['opt_type'] == 'CE' else '🔴 <b>Kyu Bearish lagta hai:</b>'} {html.escape(p['reason'])}\n"
         f"⚠️ <i>SEBI Warning: Research setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
     )
 
@@ -2908,6 +2945,267 @@ def refresh_and_format_daily_fno_report(conn: sqlite3.Connection) -> str:
         f"• <b>🚀 Max High Today:</b> ₹{max_hi:,.1f} (<b>{max_hi_pct:+.1f}%</b>)\n"
         f"• <b>Status:</b> {badge}"
     )
+
+
+def log_fno_call(
+    conn: sqlite3.Connection | None,
+    source_type: str,
+    symbol: str,
+    strike: float,
+    opt_type: str,
+    expiry: str,
+    lot_size: int,
+    spot_entry: float,
+    entry_premium: float,
+    sl_premium: float,
+    t1_premium: float,
+    t2_premium: float,
+    pattern: str = "",
+    reason: str = "",
+    is_estimated: bool = False,
+    gate_status: str = "LIVE_SENT",
+) -> None:
+    """Logs EVERY F&O call (Daily, Intraday 1-5, Catalyst 80+, Admin Diagnostic) for 4:10 PM learning."""
+    if conn is None or entry_premium <= 0:
+        return
+    try:
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        now_ts = int(time.time())
+        with DB_LOCK:
+            dup = conn.execute(
+                "SELECT id FROM fno_calls_history WHERE call_date = ? AND source_type = ? AND symbol = ? AND strike = ? AND opt_type = ? AND gate_status = ?",
+                (today_str, source_type, symbol.upper(), float(strike), opt_type.upper(), gate_status),
+            ).fetchone()
+            if dup:
+                return
+            conn.execute(
+                """
+                INSERT INTO fno_calls_history
+                (call_date, source_type, symbol, strike, opt_type, expiry, lot_size, spot_entry, entry_premium,
+                 sl_premium, t1_premium, t2_premium, pattern, reason, is_estimated, gate_status, status,
+                 close_premium, max_high_premium, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?)
+                """,
+                (
+                    today_str, source_type, symbol.upper(), float(strike), opt_type.upper(), expiry,
+                    int(lot_size), float(spot_entry), float(entry_premium), float(sl_premium),
+                    float(t1_premium), float(t2_premium), (pattern or "General")[:80], (reason or "")[:200],
+                    1 if is_estimated else 0, gate_status, float(entry_premium), float(entry_premium), now_ts,
+                ),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.debug("log_fno_call error: %s", exc)
+
+
+def _get_fno_ai_weight_boost(conn: sqlite3.Connection | None, pattern: str, opt_type: str) -> int:
+    """Returns small capped AI confidence adjustment (-8..+8) learned from past EOD F&O results."""
+    if conn is None:
+        return 0
+    try:
+        raw = get_state(conn, "fno_ai_weights", "{}") or "{}"
+        w = json.loads(raw) if raw.startswith("{") else {}
+        boost = 0
+        pat_key = f"pat:{(pattern or '').split('(')[0].strip().lower()[:30]}"
+        opt_key = f"opt:{(opt_type or '').upper()}"
+        boost += int(w.get(pat_key, 0))
+        boost += int(w.get(opt_key, 0))
+        return max(-8, min(8, boost))
+    except Exception:
+        return 0
+
+
+def run_daily_fno_learning_engine(
+    conn: sqlite3.Connection,
+    send_admin_summary: bool = True,
+    call_date: str | None = None,
+    subs: list[dict] | None = None,
+    return_admin: bool = True,
+) -> str:
+    """Runs daily at 4:10 PM IST:
+    - Public F&O Performance Report (LIVE_SENT calls, Day High, BOOM/T1/T2/SL, Reason, Live Compare) -> ALL subscribers.
+    - Admin-Only F&O AI Learning Report (incl. blocked diagnostics, breakdowns, updated AI weights) -> ADMIN_CHAT_IDS only.
+    """
+    target_date = call_date or datetime.now(IST).strftime("%Y-%m-%d")
+    with DB_LOCK:
+        rows = conn.execute(
+            """
+            SELECT id, source_type, symbol, strike, opt_type, expiry, lot_size, spot_entry,
+                   entry_premium, sl_premium, t1_premium, t2_premium, pattern, reason, is_estimated, gate_status,
+                   close_premium, max_high_premium
+            FROM fno_calls_history
+            WHERE call_date = ?
+            ORDER BY id ASC
+            """,
+            (target_date,),
+        ).fetchall()
+
+    if not rows:
+        return f"📊 <b>F&O DAY-END REPORT ({fmt_short_date(target_date)})</b>\n━━━━━━━━━━━━━━━━━━\n• Aaj koi F&O call log nahi hua."
+
+    wins, losses, flats = 0, 0, 0
+    pub_wins, pub_losses, pub_flats = 0, 0, 0
+    total_pnl_inr_live = 0.0
+    ce_w, ce_l, pe_w, pe_l = 0, 0, 0, 0
+    idx_w, idx_l, stk_w, stk_l = 0, 0, 0, 0
+    pat_stats: dict[str, list[int]] = {}
+    admin_lines: list[str] = []
+    pub_lines: list[str] = []
+    lessons_list: list[str] = []
+    idx_set = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"}
+
+    for r in rows:
+        cid, src_t, sym, strike, opt_t, exp, lot, spot_e, entry_p, sl_p, t1_p, t2_p, pat, reason_txt, is_est, gate_st, prev_cls, prev_hi = r
+        ltp, hi = _fetch_option_ltp_and_high(sym, exp, strike, opt_t)
+        est_tag = ""
+        if ltp <= 0:
+            y_sym = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "MIDCPNIFTY": "^NSEMDCP50", "SENSEX": "^BSESN"}.get(sym, sym)
+            q_s = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(y_sym)
+            if q_s and float(q_s.get("price") or 0) > 0:
+                sp_now = float(q_s["price"])
+                try:
+                    d_left = max(1, (datetime.strptime(exp, "%d-%b-%Y").date() - datetime.now(IST).date()).days)
+                except Exception:
+                    d_left = 5
+                ltp = round(_bs_option_price(sp_now, float(strike), d_left, 14.0 if sym in idx_set else 24.0, opt_t), 2)
+                hi = max(float(prev_hi or entry_p), ltp)
+                est_tag = " <i>(Est. EOD)</i>"
+            else:
+                ltp = float(prev_cls or entry_p)
+                hi = max(float(prev_hi or entry_p), ltp)
+                est_tag = " <i>(Cached)</i>"
+
+        max_hi = max(float(prev_hi or entry_p), float(hi or ltp), ltp)
+        pnl_pct = ((ltp - entry_p) / entry_p * 100.0) if entry_p > 0 else 0.0
+        max_hi_pct = ((max_hi - entry_p) / entry_p * 100.0) if entry_p > 0 else 0.0
+        pnl_inr = (ltp - entry_p) * int(lot or 1)
+
+        if max_hi >= t2_p:
+            status, badge, is_win, is_loss = "TARGET2_HIT", "💥 BOOM! TARGET 2 HIT", True, False
+            lesson = f"{sym} {opt_t} ({pat}) BOOM T2 (+{max_hi_pct:.0f}%)"
+        elif max_hi >= t1_p:
+            status, badge, is_win, is_loss = "TARGET1_HIT", "🎯 TARGET 1 HIT", True, False
+            lesson = f"{sym} {opt_t} ({pat}) hit T1 (+{max_hi_pct:.0f}%)"
+        elif ltp <= sl_p:
+            status, badge, is_win, is_loss = "SL_HIT", "🛑 SL HIT", False, True
+            lesson = f"{sym} {opt_t} ({pat}) hit SL ({pnl_pct:.1f}%)"
+        else:
+            status, badge, is_win, is_loss = "EXPIRED_FLAT", "⚪ OPEN / FLAT", False, False
+            lesson = f"{sym} {opt_t} closed {pnl_pct:+.1f}% (Day Hi +{max_hi_pct:.1f}%)"
+
+        lessons_list.append(f"• {lesson}")
+        with DB_LOCK:
+            conn.execute(
+                """
+                UPDATE fno_calls_history
+                SET status = ?, close_premium = ?, max_high_premium = ?, pnl_pct = ?, max_high_pct = ?, pnl_inr = ?, lesson = ?
+                WHERE id = ?
+                """,
+                (status, ltp, max_hi, round(pnl_pct, 2), round(max_hi_pct, 2), round(pnl_inr, 0), lesson, cid),
+            )
+
+        pat_key = f"pat:{(pat or 'general').split('(')[0].strip().lower()[:30]}"
+        pat_stats.setdefault(pat_key, [0, 0])
+        if is_win:
+            wins += 1
+            pat_stats[pat_key][0] += 1
+            if opt_t == "CE": ce_w += 1
+            else: pe_w += 1
+            if sym in idx_set: idx_w += 1
+            else: stk_w += 1
+        elif is_loss:
+            losses += 1
+            pat_stats[pat_key][1] += 1
+            if opt_t == "CE": ce_l += 1
+            else: pe_l += 1
+            if sym in idx_set: idx_l += 1
+            else: stk_l += 1
+        else:
+            flats += 1
+
+        cmp_lnk = _fno_live_compare_link(sym, exp, float(strike), opt_t)
+        why_lbl = "🟢 Bullish:" if opt_t == "CE" else "🔴 Bearish:"
+        short_rsn = html.escape((reason_txt or pat or "Technical + OI setup")[:110])
+
+        if gate_st == "LIVE_SENT":
+            total_pnl_inr_live += pnl_inr
+            if is_win: pub_wins += 1
+            elif is_loss: pub_losses += 1
+            else: pub_flats += 1
+            pub_lines.append(
+                f"• <b>{sym} {strike:,.0f} {opt_t}</b> [{src_t} • Exp {exp}]\n"
+                f"  {badge}{est_tag} | Entry: ₹{entry_p:,.1f} → Close: ₹{ltp:,.1f} (<b>{pnl_pct:+.1f}%</b>)\n"
+                f"  🚀 <b>Day High:</b> ₹{max_hi:,.1f} (<b>+{max_hi_pct:.1f}%</b>) | 1 Lot: <b>₹{pnl_inr:+,.0f}</b>\n"
+                f"  {why_lbl} {short_rsn}\n"
+                f"  {cmp_lnk}"
+            )
+
+        g_icon = "🛡️" if gate_st != "LIVE_SENT" else "•"
+        admin_lines.append(
+            f"{g_icon} <b>{sym} {strike:,.0f} {opt_t}</b> [{src_t}] {badge}{est_tag}\n"
+            f"   ₹{entry_p:,.1f} → ₹{ltp:,.1f} (<b>{pnl_pct:+.1f}%</b> | Hi +{max_hi_pct:.1f}% | 1 Lot: <b>₹{pnl_inr:+,.0f}</b>)"
+        )
+
+    # Update learned F&O weights in bot_state (light capped -6..+6)
+    weights = {}
+    try:
+        with DB_LOCK:
+            raw_w = get_state(conn, "fno_ai_weights", "{}") or "{}"
+            weights = json.loads(raw_w) if raw_w.startswith("{") else {}
+            for pk, (pw, pl) in pat_stats.items():
+                cur = int(weights.get(pk, 0))
+                if pw > pl:
+                    cur = min(6, cur + 1)
+                elif pl > pw:
+                    cur = max(-6, cur - 1)
+                weights[pk] = cur
+            if ce_w + ce_l > 0:
+                weights["opt:CE"] = max(-4, min(4, int(weights.get("opt:CE", 0)) + (1 if ce_w > ce_l else -1 if ce_l > ce_w else 0)))
+            if pe_w + pe_l > 0:
+                weights["opt:PE"] = max(-4, min(4, int(weights.get("opt:PE", 0)) + (1 if pe_w > pe_l else -1 if pe_l > pe_w else 0)))
+            set_state(conn, "fno_ai_weights", json.dumps(weights))
+            conn.commit()
+    except Exception:
+        pass
+
+    # 1) PUBLIC F&O PERFORMANCE REPORT (sent to ALL subscribers!)
+    pub_dec = pub_wins + pub_losses
+    pub_wr = (pub_wins / pub_dec * 100.0) if pub_dec > 0 else 0.0
+    public_report = (
+        f"🎯 <b>DAILY F&O PERFORMANCE REPORT ({fmt_short_date(target_date)})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>Live Calls:</b> {len(pub_lines)} | <b>Win:</b> {pub_wins} | <b>SL:</b> {pub_losses} | <b>Flat:</b> {pub_flats} | <b>Win Rate:</b> {pub_wr:.0f}%\n"
+        f"💰 <b>Total 1-Lot Net P&L:</b> <b>₹{total_pnl_inr_live:+,.0f}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        + ("\n\n".join(pub_lines[:8]) if pub_lines else "• Aaj koi verified live F&O call broadcast nahi hua.")
+        + "\n\n⚠️ <i>SEBI Warning: Research performance tracking hai, financial advice nahi. Broker app me exact LTP verify karein.</i>"
+    )
+
+    # 2) ADMIN-ONLY F&O AI LEARNING REPORT
+    tot_dec = wins + losses
+    wr = (wins / tot_dec * 100.0) if tot_dec > 0 else 0.0
+    admin_report = (
+        f"🧠 <b>F&O AI LEARNING REPORT — ADMIN ONLY ({fmt_short_date(target_date)})</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>All Calls:</b> {len(rows)} (Live: {len(pub_lines)} | Blocked 🛡️: {len(rows) - len(pub_lines)})\n"
+        f"🏆 <b>Win:</b> {wins} | <b>SL:</b> {losses} | <b>Flat:</b> {flats} | <b>Win Rate:</b> {wr:.0f}%\n"
+        f"💰 <b>Live 1-Lot Net P&L:</b> <b>₹{total_pnl_inr_live:+,.0f}</b>\n"
+        f"📈 <b>Breakdown:</b> CE {ce_w}W/{ce_l}L • PE {pe_w}W/{pe_l}L | Index {idx_w}W/{idx_l}L • Stock {stk_w}W/{stk_l}L\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        + "\n".join(admin_lines[:10])
+        + "\n\n📝 <b>Today's Lessons:</b>\n" + "\n".join(lessons_list[:6])
+        + f"\n\n⚙️ <b>Updated AI Weights:</b> <code>{html.escape(json.dumps(weights)[:220])}</code>"
+    )
+
+    if send_admin_summary:
+        # Broadcast PUBLIC performance report to ALL subscribers (only when at least 1 live call occurred)
+        if pub_lines and subs:
+            broadcast_to_subscribers(conn, subs, public_report)
+        # Send AI LEARNING report to ADMIN ONLY
+        for _acid in ADMIN_CHAT_IDS:
+            send_telegram_text(_acid, admin_report)
+    return admin_report if return_admin else public_report
+
 
 
 THREE_WINDOW_GUIDE = (
@@ -4028,6 +4326,7 @@ def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -
         f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} ({lvls['sl_pct']}%) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
         f"{t_line}\n"
         f"📈 <b>Setup:</b> {lvls['pattern']} | <b>⏳</b> Intraday – 2 Days\n"
+        f"{'🟢 <b>Kyu Bullish lagta hai:</b>' if opt_type == 'CE' else '🔴 <b>Kyu Bearish lagta hai:</b>'} High-impact news catalyst + {lvls['pattern']} momentum ({sym} Spot ₹{spot:,.1f})\n"
         f"{cmp_link_c}\n"
         f"{'📡 <i>Mode: Chart + Live VIX Est. Premium (NSE 403 fallback — broker app me exact LTP verify karein!)</i>' + chr(10) if is_est_c else ''}⚠️ <i>SEBI Warning: Setup analysis hai, financial advice nahi.</i>"
     )
@@ -5006,6 +5305,8 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
                 send_telegram_text(chat_id, f"🧹 Cleaned <b>{psym}</b> ({today_p}): picks={c1}, win_lessons={c2}, pm_lessons={c3}")
             else:
                 send_telegram_text(chat_id, "Usage: <code>/purgepick UNIMECH</code>")
+        elif text.startswith("/fnoreport"):
+            send_telegram_text(chat_id, run_daily_fno_learning_engine(conn, send_admin_summary=False, return_admin=(chat_id in ADMIN_CHAT_IDS)))
         elif text.startswith("/fno"):
             b = parse_budget_inr(text)
             if b:
@@ -5170,6 +5471,12 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                             f"🕒 <b>Checked:</b> {ver_i['verified_at']}\n"
                             f"{cmp_link_i}"
                         )
+                        log_fno_call(
+                            conn, "INTRADAY", sym, float(pick["strike"]), opt_type, oc["expiry"], int(lot),
+                            spot_live_i, ltp, lvls_i["sl_p"], lvls_i["t1_p"], lvls_i["t2_p"],
+                            pattern=lvls_i["pattern"], reason=best["reason"],
+                            is_estimated=is_est_i, gate_status="ADMIN_DIAGNOSTIC",
+                        )
                         for _acid in ADMIN_CHAT_IDS:
                             send_telegram_text(_acid, admin_msg)
                         return
@@ -5180,10 +5487,17 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                         f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Verified Live):</b> ₹{lot_cost:,.0f} (₹10K–₹15K ✅)\n"
                         f"🛑 <b>Strict Option SL:</b> ₹{lvls_i['sl_p']:,.1f} ({lvls_i['sl_pct']}%) • <b>Spot SL:</b> ₹{lvls_i['spot_sl']:,.1f}\n"
                         f"🎯 <b>Target 1:</b> ₹{lvls_i['t1_p']:,.1f} (+{lvls_i['t1_pct']}%) | <b>Target 2:</b> ₹{lvls_i['t2_p']:,.1f} (+{lvls_i['t2_pct']}%)\n"
-                        f"📈 <b>Setup:</b> {lvls_i['pattern']} • {html.escape(best['reason'])}\n"
+                        f"📈 <b>Setup:</b> {lvls_i['pattern']}\n"
+                        f"{'🟢 <b>Kyu Bullish lagta hai:</b>' if opt_type == 'CE' else '🔴 <b>Kyu Bearish lagta hai:</b>'} {html.escape(best['reason'])}\n"
                         f"🕒 <b>AI Verified:</b> {ver_i['verified_at']}\n"
                         f"{cmp_link_i}\n"
                         f"⚠️ <i>SEBI Warning: Live OI + chart setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
+                    )
+                    log_fno_call(
+                        conn, "INTRADAY", sym, float(pick["strike"]), opt_type, oc["expiry"], int(lot),
+                        spot_live_i, ltp, lvls_i["sl_p"], lvls_i["t1_p"], lvls_i["t2_p"],
+                        pattern=lvls_i["pattern"], reason=best["reason"],
+                        is_estimated=False, gate_status="LIVE_SENT",
                     )
                     broadcast_to_subscribers(conn, _subs, msg)
                 except Exception as exc:
@@ -5212,6 +5526,11 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         send_daily_4pm_report(conn, subs=subs)
         run_daily_self_learning_engine(client, conn)
         set_state(conn, "last_4pm_report_date", today_str)
+
+    # 3b. 4:10 PM IST F&O Calls Day-End Report + Self-Learning AI Brain
+    if 1610 <= hhmm <= 1625 and is_market_open_day(now_ist) and get_state(conn, "last_410pm_fno_learn_date") != today_str:
+        run_daily_fno_learning_engine(conn, send_admin_summary=True, subs=subs)
+        set_state(conn, "last_410pm_fno_learn_date", today_str)
 
     # 4. Friday 4:15 PM IST Weekly Day-by-Day Report
     if now_ist.weekday() == 4 and 1613 <= hhmm <= 1625 and is_market_open_day(now_ist) and get_state(conn, "last_weekly_report_date") != today_str:
