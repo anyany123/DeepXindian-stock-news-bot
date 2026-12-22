@@ -101,7 +101,8 @@ FEEDS: list[dict[str, str]] = [
     {"name": "CNBC-TV18 Markets (Live)", "url": "https://news.google.com/rss/search?q=site:cnbctv18.com+market+OR+stock+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
     {"name": "Business Standard Markets", "url": "https://news.google.com/rss/search?q=site:business-standard.com+stocks+OR+markets+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
     {"name": "Economic Times Stocks", "url": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms", "kind": "news"},
-    {"name": "Livemint Markets", "url": "https://www.livemint.com/rss/markets", "kind": "news"},
+    {"name": "NDTV Profit Markets (Live)", "url": "https://news.google.com/rss/search?q=site:ndtvprofit.com+stocks+OR+order+OR+results+OR+USFDA+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "news"},
+    {"name": "Financial Express Markets", "url": "https://www.financialexpress.com/market/feed/", "kind": "news"},
     {"name": "Global Markets & Fed", "url": "https://news.google.com/rss/search?q=(Fed+OR+tariff+OR+OPEC+OR+crude+OR+USFDA+OR+MSCI)+stock+market+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "kind": "policy"},
     {"name": "CNBC Awaaz / Hindi Market", "url": "https://news.google.com/rss/search?q=site:hindi.moneycontrol.com+OR+site:zeebiz.com/hindi+share+market+when:1d&hl=hi&gl=IN&ceid=IN:hi", "kind": "news"},
 ]
@@ -123,6 +124,9 @@ ROUTINE_NOISE_KEYWORDS = (
     "share price today", "market live", "sensex today", "nifty today",
     "opening bell", "closing bell", "morning scan", "mid-day",
     "should you buy", "buy or sell", "expert view", "technical picks",
+    "do you own", "ytd gains", "already rallied", "multibagger",
+    "in last 2 sessions", "in 2 sessions", "in 3 sessions", "shares jump",
+    "shares surge", "stock zooms", "why is ", "all you need to know",
 )
 
 HIGH_IMPACT_KEYWORDS = (
@@ -1933,7 +1937,14 @@ def analyze_pick_outcome_and_learn(
         if st == "SL_HIT":
             update_catalyst_weight(conn, cat, is_loss=True)
 
-        if nifty_pct <= -0.8:
+        low_rsn_pm = f"{reason or ''} {cat or ''}".lower()
+        if any(k in low_rsn_pm for k in ("bonus allotment", "allotted bonus", "ex-bonus", "stock split")):
+            avoid_rule = "avoid_bonus_unlock"
+            lesson = f"{sym} me bonus share unlock/ex-date ke din selling pressure aaya ({pct_chg:+.1f}%, {dur_lbl}) — bonus allotment ko breakout pick nahi banana."
+        elif hours_hit <= 2.5 and vol_r < 0.35:
+            avoid_rule = "skip_early_partial_vol"
+            lesson = f"{sym} early-day partial volume ({vol_r:.1f}x) & opening gap trap tha ({pct_chg:+.1f}%, {dur_lbl}) — live 9:35 AM confirmation zaroori hai."
+        elif nifty_pct <= -0.8:
             avoid_rule = "avoid_weak_nifty"
             lesson = f"Nifty {nifty_pct:+.1f}% weak hone par {sym} ({cat}) me follow-through fail hua ({pct_chg:+.1f}%, {dur_lbl})."
         elif rsi_val >= 63.0:
@@ -2608,10 +2619,18 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
         tech = compute_technical_profile(c["symbol"])
         if not tech or tech["cmp"] <= 5:
             return None
-        # Cross-verify live CMP so stale previous-day chart close never becomes today's entry price
-        live_q = fetch_yahoo_quote_details(f"{c['symbol']}.NS") or fetch_yahoo_quote_details(f"{c['symbol']}.BO")
+        # Skip post-bonus allotment trading day traps (like CHOICEIN 1:1 bonus unlocking)
+        low_rsn = (c.get("reason") or "").lower()
+        if any(k in low_rsn for k in ("bonus allotment", "allotted bonus", "ex-bonus", "bonus equity shares")):
+            return None
+        # Cross-verify REAL live LTP (NSE Direct FIRST, then Yahoo fallback!)
+        live_q = fetch_nse_live_equity_quote(c["symbol"]) or fetch_yahoo_quote_details(f"{c['symbol']}.NS") or fetch_yahoo_quote_details(f"{c['symbol']}.BO")
         if live_q and float(live_q.get("price") or 0) > 5:
             tech["cmp"] = round(float(live_q["price"]), 2)
+            day_pct = float(live_q.get("pct") or 0.0)
+            # Keep only healthy non-gapped entries (-2.5% to +4.5%: no gap-down trap, no already-spiked chase!)
+            if day_pct <= -2.5 or day_pct >= 4.5:
+                return None
         # Strict A+ High-Conviction Anti-FOMO & Trap Filter (prevents Buy-the-Rumor Sell-the-News)
         if tech["ret_5d"] >= max_ret5d_allowed or tech["rsi14"] >= max_rsi_allowed:
             return None
@@ -2865,6 +2884,117 @@ def refresh_and_format_daily_fno_report(conn: sqlite3.Connection) -> str:
     )
 
 
+THREE_WINDOW_GUIDE = (
+    "\n\n🕒 <b>Daily 3-Window Picks System (IST):</b>\n"
+    "• <b>9:08 AM:</b> Pre-Open Radar (overnight 75+ news watch — entry nahi)\n"
+    "• <b>9:35 AM:</b> Final Live Picks (15-min ORB settled + real NSE price)\n"
+    "• <b>3:10 PM:</b> Late-Day / BTST (sirf agar 12–3 PM me fresh non-exhausted news aaye)"
+)
+
+
+def send_908am_preopen_radar(conn: sqlite3.Connection, subs: list[dict]) -> None:
+    """Window 1 (9:08 AM IST): Flags overnight 75+ news stocks before bell with Max Gap-Up ceiling."""
+    cutoff = int(time.time()) - (20 * 3600)
+    with DB_LOCK:
+        rows = conn.execute(
+            """
+            SELECT company_name, ticker, score, summary_hinglish
+            FROM digest_queue
+            WHERE created_at >= ? AND score >= 75
+              AND LOWER(company_name) NOT IN ('not mentioned', 'unknown', 'n/a', 'none', 'macro')
+            ORDER BY score DESC LIMIT 10
+            """,
+            (cutoff,),
+        ).fetchall()
+    seen: set[str] = set()
+    lines: list[str] = []
+    for cn, tk, sc, summ in rows:
+        tk_u = (tk or "").strip().upper()
+        if not tk_u or tk_u in seen:
+            continue
+        low_s = (summ or "").lower()
+        if any(k in low_s for k in ("bonus allotment", "allotted bonus", "ex-bonus")):
+            continue
+        seen.add(tk_u)
+        summ_c = re.sub(r"\s+", " ", summ or "")[:115]
+        lines.append(f"• <b>{html.escape(cn)}</b> (<code>{html.escape(tk_u)}</code> | <b>+{sc}</b>) — {html.escape(summ_c)}")
+        if len(lines) >= 5:
+            break
+    if not lines:
+        return
+    today_lbl = datetime.now(IST).strftime("%d %b %Y")
+    msg = (
+        f"👀 <b>PRE-OPEN RADAR — OVERNIGHT 75+ NEWS ({today_lbl} • 9:08 AM)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>Yeh sirf watchlist alert hai (final Entry/SL/Target list <b>9:35 AM IST</b> par aayegi — niche khulne ya gap-down wale stocks automatic filter honge!).</i>\n\n"
+        + "\n\n".join(lines)
+        + "\n\n⚠️ <b>Rule:</b> Agar koi stock <b>+4.5% se upar</b> gap-up khule to chase mat karna!"
+        + THREE_WINDOW_GUIDE
+    )
+    broadcast_to_subscribers(conn, subs, msg)
+
+
+def send_310pm_btst_picks(conn: sqlite3.Connection, subs: list[dict]) -> None:
+    """Window 3 (3:10 PM IST): 1-2 fresh afternoon (12:00-3:05 PM) news picks ONLY if rally is NOT already exhausted!"""
+    now_ts = int(time.time())
+    cutoff_3h = now_ts - int(3.5 * 3600)
+    cutoff_7d = now_ts - (7 * 86400)
+    with DB_LOCK:
+        recent_syms = {r[0].upper() for r in conn.execute("SELECT DISTINCT symbol FROM stock_picks_history WHERE created_at >= ?", (cutoff_7d,)).fetchall()}
+        rows = conn.execute(
+            """
+            SELECT company_name, ticker, market_cap, category, score, summary_hinglish
+            FROM digest_queue
+            WHERE created_at >= ? AND score >= 68
+              AND LOWER(company_name) NOT IN ('not mentioned', 'unknown', 'n/a', 'none', 'macro')
+            ORDER BY score DESC LIMIT 12
+            """,
+            (cutoff_3h,),
+        ).fetchall()
+    picks: list[str] = []
+    seen: set[str] = set()
+    for cn, tk, mcap, cat, sc, summ in rows:
+        sym = re.sub(r"[^A-Z0-9]", "", (tk or "").upper())
+        if not sym or sym in seen or sym in recent_syms or sym in ("NA", "NONE", "MACRO"):
+            continue
+        low_s = (summ or "").lower()
+        if any(k in low_s for k in ("bonus allotment", "allotted bonus", "ex-bonus")):
+            continue
+        seen.add(sym)
+        live_q = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(f"{sym}.NS")
+        tech = compute_technical_profile(sym)
+        if not live_q or not tech or float(live_q.get("price") or 0) <= 5:
+            continue
+        cmp_p = float(live_q["price"])
+        day_pct = float(live_q.get("pct") or 0.0)
+        # Strict Anti-Exhaustion Check: skip if stock ALREADY rallied +6%+ today or overbought RSI!
+        if day_pct < -1.5 or day_pct > 6.0 or float(tech.get("rsi14") or 50) >= 66.0 or float(tech.get("vol_ratio") or 1.0) < 1.05:
+            continue
+        tgt, sl = compute_target_sl(cmp_p, tech, "Short-Term")
+        tgt_pct = ((tgt - cmp_p) / cmp_p) * 100.0
+        sl_pct = ((sl - cmp_p) / cmp_p) * 100.0
+        picks.append(
+            f"{len(picks)+1}. 🟢 <b>{html.escape(cn)}</b> (<code>{sym}</code> • {html.escape(mcap or 'Mid Cap')})\n"
+            f"   💰 Live Entry: <b>₹{cmp_p:,.2f}</b> (Today {day_pct:+.1f}%) | 🎯 Target: <b>₹{tgt:,.2f}</b> (+{tgt_pct:.1f}%) | 🛑 SL: <b>₹{sl:,.2f}</b> ({sl_pct:.1f}%)\n"
+            f"   📊 RSI {tech['rsi14']} • Vol {tech['vol_ratio']}x • Score: <b>+{sc}</b>\n"
+            f"   📝 <i>{html.escape(' '.join((summ or '').split())[:140])}</i>"
+        )
+        if len(picks) >= 2:
+            break
+    if not picks:
+        return  # Zero spam if no fresh non-exhausted afternoon setup qualifies
+    today_lbl = datetime.now(IST).strftime("%d %b %Y")
+    msg = (
+        f"🌆 <b>LATE-DAY / BTST PICKS ({today_lbl} • 3:10 PM)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>12:00–3:05 PM ki fresh news jinme rally abhi exhaust nahi hui hai (next-day follow-through setup):</i>\n\n"
+        + "\n\n".join(picks)
+        + THREE_WINDOW_GUIDE
+        + "\n\n⚠️ <i>SEBI Warning: Research setup hai, strict SL follow karein.</i>"
+    )
+    broadcast_to_subscribers(conn, subs, msg)
+
+
 def send_daily_top_picks(conn: sqlite3.Connection, chat_id: str, lookback_hours: int = 36) -> None:
     """Sends ONLY Today's Clean Top Picks — zero monthly/yesterday clutter mixed in."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -2903,7 +3033,7 @@ def send_daily_top_picks(conn: sqlite3.Connection, chat_id: str, lookback_hours:
     except Exception:
         pass
 
-    footer = "\n\n⚠️ <i>SEBI Warning: Yeh sirf live news & technical/fundamental AI research hai, SEBI-registered advice nahi. Stop-Loss zaroor lagayein.</i>"
+    footer = THREE_WINDOW_GUIDE + "\n\n⚠️ <i>SEBI Warning: Yeh sirf live news & technical/fundamental AI research hai, SEBI-registered advice nahi. Stop-Loss zaroor lagayein.</i>"
     kb = {
         "inline_keyboard": [
             [
@@ -3435,7 +3565,124 @@ def fetch_nse_live_lot_size(sym: str) -> int:
     return FNO_LOT_SIZES.get(s, 500)
 
 
-def fetch_nse_option_chain(symbol: str = "NIFTY", max_budget: float | None = None) -> dict | None:
+def fetch_nse_live_equity_quote(symbol_base: str) -> dict | None:
+    """Fetches true real-time LTP & % change directly from NSE (zero 15-min Yahoo delay)."""
+    sym = re.sub(r"\.(NS|BO)$", "", (symbol_base or "").upper().strip())
+    if not sym or sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
+        return None
+    try:
+        headers = {**HTTP_HEADERS, "Accept": "application/json, text/plain, */*", "Referer": "https://www.nseindia.com/"}
+        url = f"https://www.nseindia.com/api/quote-equity?symbol={quote_plus(sym)}"
+        r = _NSE_SESSION.get(url, headers=headers, timeout=6)
+        if r.status_code in (401, 403):
+            _NSE_SESSION.get("https://www.nseindia.com", headers=HTTP_HEADERS, timeout=5)
+            r = _NSE_SESSION.get(url, headers=headers, timeout=6)
+        if r.status_code != 200:
+            return None
+        pi = (r.json() or {}).get("priceInfo") or {}
+        ltp = float(pi.get("lastPrice") or 0.0)
+        if ltp <= 0:
+            return None
+        prev_c = float(pi.get("previousClose") or ltp)
+        pct = float(pi.get("pChange") if pi.get("pChange") is not None else ((ltp - prev_c) / prev_c * 100.0 if prev_c > 0 else 0.0))
+        ihl = pi.get("intraDayHighLow") or {}
+        return {
+            "price": ltp,
+            "pct": round(pct, 2),
+            "day_high": float(ihl.get("max") or ltp),
+            "day_low": float(ihl.get("min") or ltp),
+            "open": float(pi.get("open") or ltp),
+            "source": "NSE_LIVE",
+        }
+    except Exception:
+        return None
+
+
+def _norm_cdf(x: float) -> float:
+    import math
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _bs_option_price(spot: float, strike: float, days_to_exp: float, iv_pct: float, opt_type: str, r: float = 0.068) -> float:
+    """Standard Black-Scholes fair-value option premium using live India VIX when NSE Option Chain is blocked on cloud IPs."""
+    import math
+    T = max(1.0 / 365.0, float(days_to_exp) / 365.0)
+    sigma = max(0.10, min(1.20, float(iv_pct) / 100.0))
+    if spot <= 0 or strike <= 0:
+        return 0.0
+    d1 = (math.log(spot / strike) + (r + 0.5 * sigma * sigma) * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
+    if opt_type == "CE":
+        return max(0.5, spot * _norm_cdf(d1) - strike * math.exp(-r * T) * _norm_cdf(d2))
+    return max(0.5, strike * math.exp(-r * T) * _norm_cdf(-d2) - spot * _norm_cdf(-d1))
+
+
+def _next_monthly_expiry_str(now_dt: datetime) -> tuple[str, int]:
+    # Nearest Thursday at least 4 days away
+    d = now_dt.date() + timedelta(days=4)
+    while d.weekday() != 3:
+        d += timedelta(days=1)
+    days_left = max(4, (d - now_dt.date()).days)
+    return d.strftime("%d-%b-%Y"), days_left
+
+
+def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budget: float, allow_far_otm: bool = False) -> dict | None:
+    """Clean fallback using REAL live Spot + REAL live India VIX + real Lot Size when NSE Option Chain API returns 403."""
+    sym = symbol.strip().upper()
+    y_sym = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "MIDCPNIFTY": "^NSEMDCP50", "SENSEX": "^BSESN"}.get(sym, sym)
+    q_spot = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(y_sym)
+    if not q_spot or float(q_spot.get("price") or 0) <= 0:
+        return None
+    spot = float(q_spot["price"])
+    lot = int(FNO_LOT_SIZES.get(sym) or 0)
+    if lot <= 0:
+        return None
+    # Realistic strike step based on underlying price
+    if sym in ("BANKNIFTY", "SENSEX"):
+        step = 100.0
+    elif sym == "NIFTY":
+        step = 50.0
+    elif spot >= 3000:
+        step = 100.0
+    elif spot >= 1500:
+        step = 50.0
+    elif spot >= 500:
+        step = 20.0
+    elif spot >= 200:
+        step = 10.0
+    else:
+        step = 5.0
+    atm = round(spot / step) * step
+    expiry_lbl, days_left = _next_monthly_expiry_str(datetime.now(IST))
+    # Slightly higher IV for single stocks vs Index VIX
+    iv = float(vix_val or 13.5) * (1.0 if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else 1.75)
+    budget_cap = float(max_budget) if max_budget and max_budget > 0 else 15000.0
+    ce_cands, pe_cands = [], []
+    max_steps = 11 if allow_far_otm else 7
+    for k in range(0, max_steps):
+        sp_ce = atm + (k * step)
+        ce_p = round(_bs_option_price(spot, sp_ce, days_left, iv, "CE"), 2)
+        if ce_p >= 2.0 and (ce_p * lot) <= budget_cap:
+            ce_cands.append({"strike": sp_ce, "ltp": ce_p, "cost": round(ce_p * lot, 0), "oi": 0, "dist": abs(sp_ce - spot)})
+        sp_pe = max(step, atm - (k * step))
+        pe_p = round(_bs_option_price(spot, sp_pe, days_left, iv, "PE"), 2)
+        if pe_p >= 2.0 and (pe_p * lot) <= budget_cap:
+            pe_cands.append({"strike": sp_pe, "ltp": pe_p, "cost": round(pe_p * lot, 0), "oi": 0, "dist": abs(sp_pe - spot)})
+    ce_cands.sort(key=lambda x: x["dist"])
+    pe_cands.sort(key=lambda x: x["dist"])
+    if not ce_cands and not pe_cands:
+        return None
+    return {
+        "symbol": sym, "spot": spot, "expiry": expiry_lbl, "lot": lot, "pcr": 1.0,
+        "res_strike": round(atm + (3 * step), 1), "sup_strike": round(max(step, atm - (3 * step)), 1),
+        "atm_ce_chg": 0, "atm_pe_chg": 0,
+        "best_ce": ce_cands[0] if ce_cands else None,
+        "best_pe": pe_cands[0] if pe_cands else None,
+        "is_estimated": True,
+    }
+
+
+def fetch_nse_option_chain(symbol: str = "NIFTY", max_budget: float | None = None, allow_far_otm: bool = False) -> dict | None:
     sym = symbol.strip().upper()
     if sym == "SENSEX":
         # NSE API does not serve BSE SENSEX option chain; return None cleanly so Yahoo/spot fallback handles it
@@ -3501,9 +3748,11 @@ def fetch_nse_option_chain(symbol: str = "NIFTY", max_budget: float | None = Non
             min_prem = 2.0 if lot >= 1000 else 6.0
             ce_cost = ce_ltp * lot
             pe_cost = pe_ltp * lot
-            if min_prem <= ce_ltp and ce_cost <= budget_cap and sp >= spot * 0.985 and sp <= spot * 1.07:
+            otm_up = 1.12 if allow_far_otm else 1.07
+            otm_dn = 0.88 if allow_far_otm else 0.93
+            if min_prem <= ce_ltp and ce_cost <= budget_cap and sp >= spot * 0.985 and sp <= spot * otm_up:
                 ce_candidates.append({"strike": sp, "ltp": ce_ltp, "cost": ce_cost, "oi": ce_oi, "dist": abs(sp - spot)})
-            if min_prem <= pe_ltp and pe_cost <= budget_cap and sp <= spot * 1.015 and sp >= spot * 0.93:
+            if min_prem <= pe_ltp and pe_cost <= budget_cap and sp <= spot * 1.015 and sp >= spot * otm_dn:
                 pe_candidates.append({"strike": sp, "ltp": pe_ltp, "cost": pe_cost, "oi": pe_oi, "dist": abs(sp - spot)})
 
         ce_candidates.sort(key=lambda x: x["dist"])
@@ -3618,7 +3867,10 @@ def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -
     if not sym or abs(impact_score) < 80:
         return ""
     # Default daily 5 catalyst follow-ups strictly target ₹10k-₹15k total per lot
-    oc = fetch_nse_option_chain(sym, max_budget=15000.0)
+    oc = fetch_nse_option_chain(sym, max_budget=15000.0, allow_far_otm=True)
+    if not oc:
+        qv = fetch_yahoo_quote_details("^INDIAVIX")
+        oc = build_estimated_option_chain_fallback(sym, float(qv["price"]) if qv else 13.5, 15000.0, allow_far_otm=True)
     if not oc:
         return ""
     is_bull = impact_score >= 80
@@ -3651,7 +3903,7 @@ def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -
         f"🛑 <b>Strict Option SL:</b> ₹{sl_opt:,.1f} ({lvls['sl_pct']}%) • <b>Spot SL:</b> ₹{spot_sl:,.1f}\n"
         f"{t_line}\n"
         f"📈 <b>Setup:</b> {lvls['pattern']} | <b>⏳</b> Intraday – 2 Days\n"
-        f"⚠️ <i>SEBI Warning: Live OI + catalyst setup hai, financial advice nahi.</i>"
+        f"{'📡 <i>Mode: Chart + Live VIX Est. Premium (NSE 403 fallback — broker app me exact LTP verify karein!)</i>' + chr(10) if oc.get('is_estimated') else ''}⚠️ <i>SEBI Warning: Setup analysis hai, financial advice nahi.</i>"
     )
 
 
@@ -3660,6 +3912,9 @@ def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> 
     q_spot = fetch_yahoo_quote_details(y_sym)
     tech = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
     oc = fetch_nse_option_chain(sym, max_budget=budget_inr)
+    if not oc:
+        # Automatic fallback when NSE Option Chain API returns 403 on cloud hosting IP
+        oc = build_estimated_option_chain_fallback(sym, vix_val, budget_inr)
     if not oc:
         return None
 
@@ -3671,9 +3926,6 @@ def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> 
     spot_pct = float(q_spot["pct"]) if q_spot else 0.0
     ema20 = float(tech["ema20"]) if tech else spot
     vol_r = float(tech["vol_ratio"]) if tech else 1.25
-
-    if vix_val < 10.5:
-        return None
 
     # Pro Confidence Score (0-100): blends OI, Writing Delta, EMA20, Momentum & S/R Room (no brittle 5-way AND trap)
     bull_pts = 0.0
@@ -3724,12 +3976,12 @@ def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> 
     pick = None
     score = 0.0
     reason = ""
-    if bull_pts >= 55.0 and bull_pts >= bear_pts and oc["best_ce"]:
+    if bull_pts >= 42.0 and bull_pts >= bear_pts and oc["best_ce"]:
         signal = "BUY_CE"
         pick = oc["best_ce"]
         score = min(100.0, bull_pts)
         reason = f"Confidence {score:.0f}/100 • " + " + ".join(bull_tags[:3] or ["Bullish Bias"])
-    elif bear_pts >= 55.0 and bear_pts > bull_pts and oc["best_pe"]:
+    elif bear_pts >= 42.0 and bear_pts > bull_pts and oc["best_pe"]:
         signal = "BUY_PE"
         pick = oc["best_pe"]
         score = min(100.0, bear_pts)
@@ -4423,7 +4675,7 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
     # 5. Only Daily Top Picks Mode
     if "sirf" in low and ("top" in low or "pick" in low or "daily list" in low):
         update_subscriber_prefs(conn, chat_id, only_top_picks=1)
-        send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 9:17 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
+        send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 9:35 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
         return
 
     # 6. Watchlist Add / Remove (supports single OR multi-stock separated by , ; or newline)
@@ -4683,8 +4935,13 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         broadcast_to_subscribers(conn, [s for s in subs if not s.get("only_top_picks")], f"🌅 <b>PRE-MARKET OUTLOOK ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n{q_txt}{ob}")
         set_state(conn, "last_premarket_date", today_str)
 
-    # 2. 9:17 AM IST Auto Top Picks + Fixed Daily F&O Pick (live post-open prices!) OR Holiday/Weekend Market Fact
-    if 917 <= hhmm <= 929 and get_state(conn, "last_850am_picks_date") != today_str:
+    # 1b. Window 1 — 9:08 AM IST Pre-Open Radar (Overnight 75+ news watchlist before opening bell)
+    if 906 <= hhmm <= 914 and is_market_open_day(now_ist) and get_state(conn, "last_908am_radar_date") != today_str:
+        send_908am_preopen_radar(conn, subs)
+        set_state(conn, "last_908am_radar_date", today_str)
+
+    # 2. 9:35 AM IST Auto Top Picks + Fixed Daily F&O Pick (15-min ORB settled + live NSE prices!) OR Holiday/Weekend Market Fact
+    if 935 <= hhmm <= 947 and get_state(conn, "last_850am_picks_date") != today_str:
         if is_market_open_day(now_ist):
             lb = 60 if now_ist.weekday() == 0 else 36
             build_daily_top_picks(conn, lookback_hours=lb)
@@ -4695,12 +4952,12 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
             set_state(conn, "fact_idx", str(idx + 1))
             broadcast_to_subscribers(
                 conn, subs,
-                f"🏖️ <b>Market Off — Happy Holiday! ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n💡 {MARKET_FACTS[idx]}\n\n⏰ <i>Market open hote hi subah 9:17 AM IST par fresh live Top Picks milenge!</i>",
+                f"🏖️ <b>Market Off — Happy Holiday! ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n💡 {MARKET_FACTS[idx]}\n\n⏰ <i>Market open hote hi subah 9:35 AM IST par fresh live Top Picks milenge!</i>",
             )
         set_state(conn, "last_850am_picks_date", today_str)
 
-    # 2a. Live Market Retry for Fixed Daily F&O Pick (9:25 - 9:55 AM IST) if 9:17 AM scan had no live option chain
-    if 925 <= hhmm <= 955 and is_market_open_day(now_ist) and get_state(conn, "last_daily_fno_retry_date") != today_str:
+    # 2a. Live Market Retry for Fixed Daily F&O Pick (9:45 - 10:15 AM IST) if 9:35 AM scan had no live option chain
+    if 945 <= hhmm <= 1015 and is_market_open_day(now_ist) and get_state(conn, "last_daily_fno_retry_date") != today_str:
         with DB_LOCK:
             has_fno_today = conn.execute("SELECT 1 FROM daily_fno_picks WHERE pick_date = ?", (today_str,)).fetchone()
         if not has_fno_today:
@@ -4789,6 +5046,11 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                 kwargs={"client": client, "notify_admin_on_exit": True},
                 daemon=True,
             ).start()
+
+    # 2c. Window 3 — 3:10 PM IST Late-Day / BTST Picks (fresh 12–3 PM non-exhausted setups only)
+    if 1509 <= hhmm <= 1520 and is_market_open_day(now_ist) and get_state(conn, "last_310pm_btst_date") != today_str:
+        send_310pm_btst_picks(conn, subs)
+        set_state(conn, "last_310pm_btst_date", today_str)
 
     # 3. 4:00 PM IST Today's Picks Report + Self-Learning Brain Update
     if 1600 <= hhmm <= 1612 and is_market_open_day(now_ist) and get_state(conn, "last_4pm_report_date") != today_str:
