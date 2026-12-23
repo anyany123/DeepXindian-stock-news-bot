@@ -3,4 +3,3 @@ feedparser
 requests
 pydantic
 pypdf
-curl_cffi
