@@ -393,7 +393,7 @@ def init_db(db_path: str = DB_PATH) -> sqlite3.Connection:
         if cname not in existing_sub:
             conn.execute(f"ALTER TABLE subscribers ADD COLUMN {cname} {cdef}")
 
-    conn.execute("UPDATE subscribers SET min_instant_score = 75 WHERE instant_mode = 'smart' AND min_instant_score IN (65, 73)")
+    conn.execute("UPDATE subscribers SET min_instant_score = 75 WHERE instant_mode = 'smart' AND min_instant_score IN (65, 73, 80, 85)")
 
     conn.execute("CREATE TABLE IF NOT EXISTS blocked_users (chat_id TEXT PRIMARY KEY, blocked_at INTEGER)")
     conn.execute(
@@ -5420,7 +5420,7 @@ SECTOR_RADAR_BASKETS: dict[str, dict] = {
         "stocks": ["HDFCBANK", "ICICIBANK", "AXISBANK", "BAJFINANCE"],
     },
     "IT & AI Services": {
-        "icon": "💻", "keywords": ("it ", "software", "fed", "nasdaq", "ai ", "deal win", "tcs", "infosys"),
+        "icon": "💻", "keywords": ("it", "software", "fed", "nasdaq", "ai", "deal win", "tcs", "infosys"),
         "stocks": ["TCS", "INFY", "HCLTECH", "WIPRO", "PERSISTENT"],
     },
     "Pharma & Healthcare": {
@@ -5466,6 +5466,52 @@ def _expected_move_pct_band(abs_score: int) -> tuple[float, float]:
     return (1.5, 3.0)
 
 
+_GENERIC_SECTOR_WORDS = {
+    "it", "bank", "banks", "power", "gas", "oil", "software", "tech", "india",
+    "ltd", "limited", "energy", "auto", "pharma", "health", "care", "infra",
+    "metal", "metals", "defence", "defense", "rail", "real", "estate", "solar",
+}
+
+
+def _match_sector_local_news(
+    conn: sqlite3.Connection,
+    sector_name: str,
+    direction: str,
+    cfg: dict,
+) -> list[str]:
+    """Matches ONLY fresh (last 8h, strong |score| >= 60) direction-aligned local news for the sector."""
+    stock_syms = {s.lower() for s in cfg.get("stocks", [])}
+    policy_kws = [
+        k.strip().lower()
+        for k in cfg.get("keywords", [])
+        if k.strip() and k.strip().lower() not in _GENERIC_SECTOR_WORDS and len(k.strip()) >= 4
+    ]
+    hits: list[str] = []
+    try:
+        cutoff = int(time.time()) - (8 * 3600)
+        with DB_LOCK:
+            rows = conn.execute(
+                "SELECT company_name, summary_hinglish, score FROM digest_queue WHERE created_at >= ? ORDER BY id DESC LIMIT 80",
+                (cutoff,),
+            ).fetchall()
+        for cn, summ, sc in rows:
+            sc_i = int(sc or 0)
+            if direction == "BULLISH" and sc_i < 60:
+                continue
+            if direction == "BEARISH" and sc_i > -60:
+                continue
+            blob = f"{(cn or '').lower()} {(summ or '').lower()}"
+            sym_hit = any(re.search(rf"\b{re.escape(sym)}\b", blob) for sym in stock_syms)
+            kw_hit = any(re.search(rf"\b{re.escape(k)}\b", blob) for k in policy_kws)
+            if sym_hit or kw_hit:
+                hits.append(f"[{sc_i:+d}] {cn}: {(summ or '')[:140]}")
+                if len(hits) >= 4:
+                    break
+    except Exception:
+        pass
+    return hits
+
+
 def _research_sector_wave_with_ai(
     client: genai.Client | None,
     conn: sqlite3.Connection,
@@ -5473,36 +5519,19 @@ def _research_sector_wave_with_ai(
     direction: str,
     quotes: list[dict],
 ) -> dict:
-    """Checks local digest_queue + Gemini Google Search to explain why the sector spiked, rate impact & top picks."""
+    """Strictly requires REAL TODAY news catalyst + live stock move. Never returns fake generic reasons."""
     cfg = SECTOR_RADAR_BASKETS[sector_name]
-    kws = cfg["keywords"]
-    local_hits: list[str] = []
-    try:
-        cutoff = int(time.time()) - (18 * 3600)
-        with DB_LOCK:
-            rows = conn.execute(
-                "SELECT company_name, summary_hinglish, score FROM digest_queue WHERE created_at >= ? ORDER BY id DESC LIMIT 80",
-                (cutoff,),
-            ).fetchall()
-        for cn, summ, sc in rows:
-            blob = f"{cn} {summ}".lower()
-            if any(k in blob for k in kws):
-                local_hits.append(f"[{sc:+d}] {cn}: {(summ or '')[:140]}")
-                if len(local_hits) >= 4:
-                    break
-    except Exception:
-        pass
+    local_hits = _match_sector_local_news(conn, sector_name, direction, cfg)
+    has_local = bool(local_hits)
 
     default_score = 72 if direction == "BULLISH" else -72
     out = {
+        "has_verified_catalyst": has_local,
         "impact_score": default_score,
-        "summary_hinglish": (
-            f"{sector_name} me ek saath strong {direction.lower()} sector wave dikh rahi hai."
-            if not local_hits else local_hits[0][:180]
-        ),
+        "summary_hinglish": local_hits[0][:180] if has_local else "",
         "top_stocks": [q["sym"] for q in quotes[:3]],
         "ratings": {},
-        "source_note": "Live sector tape" + (" + local news radar" if local_hits else ""),
+        "source_note": "Fresh local news + live tape" if has_local else "No fresh news found",
     }
 
     if client is None:
@@ -5510,17 +5539,20 @@ def _research_sector_wave_with_ai(
 
     try:
         now_ist = datetime.now(IST).strftime("%d %b %Y %H:%M IST")
+        today_only = datetime.now(IST).strftime("%d %b %Y")
         tape_txt = ", ".join(f"{q['sym']} Rs {q['price']:.1f} ({q['pct']:+.2f}%)" for q in quotes)
         local_txt = "\n".join(local_hits) or "No matching local headlines yet."
         prompt = (
             f"You are an 8-year Indian stock market sector analyst ({now_ist}).\n"
-            f"ALERT: Sector '{sector_name}' just triggered a {direction} WAVE!\n"
+            f"Sector '{sector_name}' is showing a live {direction} price move.\n"
             f"Live Basket Prices: {tape_txt}\n"
-            f"Recent Bot News Matches:\n{local_txt}\n\n"
-            f"Use Google Search to verify TODAY's exact breaking catalyst/policy/order/tariff news behind this {sector_name} move.\n"
+            f"Recent Bot News Matches (last 8h):\n{local_txt}\n\n"
+            f"Use Google Search to check if there is a REAL, BREAKING news catalyst from TODAY ({today_only}) specifically causing this {sector_name} move (policy, tender, tariff, USFDA, RBI, SEBI, major earnings/order).\n"
+            f"Ignore yesterday's news, generic market drift, or unrelated smallcap news.\n"
             f"Return STRICT JSON ONLY:\n"
-            f'{{"impact_score": -100 to 100 (int, positive if bullish else negative), '
-            f'"summary_hinglish": "2 crisp Hinglish lines explaining exact news trigger & bullish/bearish impact", '
+            f'{{"has_verified_catalyst": true or false, '
+            f'"impact_score": -100 to 100 (int, 0 if no real catalyst, positive if bullish else negative), '
+            f'"summary_hinglish": "2 crisp Hinglish lines explaining exact TODAY news trigger & impact (empty string if false)", '
             f'"top_stocks": ["SYM1", "SYM2", "SYM3"], '
             f'"ratings": {{"SYM1": "HIGH - short reason", "SYM2": "HIGH - short reason"}}}}'
         )
@@ -5541,15 +5573,20 @@ def _research_sector_wave_with_ai(
         m_j = re.search(r"\{.*\}", txt, re.S)
         if m_j:
             parsed = json.loads(m_j.group(0))
-            sc_i = int(parsed.get("impact_score") or default_score)
-            out["impact_score"] = max(-100, min(100, sc_i))
-            if parsed.get("summary_hinglish"):
+            verified = bool(parsed.get("has_verified_catalyst"))
+            sc_i = int(parsed.get("impact_score") or 0)
+            if verified and abs(sc_i) >= 65 and str(parsed.get("summary_hinglish") or "").strip():
+                out["has_verified_catalyst"] = True
+                out["impact_score"] = max(-100, min(100, sc_i))
                 out["summary_hinglish"] = str(parsed["summary_hinglish"]).strip()[:280]
-            if isinstance(parsed.get("top_stocks"), list) and parsed["top_stocks"]:
-                out["top_stocks"] = [str(s).upper().strip() for s in parsed["top_stocks"][:4]]
-            if isinstance(parsed.get("ratings"), dict):
-                out["ratings"] = {str(k).upper().strip(): str(v)[:80] for k, v in parsed["ratings"].items()}
-            out["source_note"] = "Live Tape + AI Google Search Verified"
+                if isinstance(parsed.get("top_stocks"), list) and parsed["top_stocks"]:
+                    out["top_stocks"] = [str(s).upper().strip() for s in parsed["top_stocks"][:4]]
+                if isinstance(parsed.get("ratings"), dict):
+                    out["ratings"] = {str(k).upper().strip(): str(v)[:80] for k, v in parsed["ratings"].items()}
+                out["source_note"] = "TODAY Verified News + Live Tape"
+            elif not has_local:
+                out["has_verified_catalyst"] = False
+                out["summary_hinglish"] = ""
     except Exception as exc:
         logger.debug("Sector AI research fallback: %s", exc)
     return out
@@ -5561,12 +5598,16 @@ def format_sector_wave_card(sector_name: str, direction: str, quotes: list[dict]
     hdr_icon = "🟢" if is_bull else "🔴"
     sc = int(ai_info.get("impact_score") or (70 if is_bull else -70))
     lo_pct, hi_pct = _expected_move_pct_band(abs(sc))
-    q_map = {q["sym"]: q for q in quotes}
+    # Only include stocks actually moving WITH the wave direction (never show +target on a -4% stock!)
+    aligned_quotes = [q for q in quotes if (q["pct"] >= 0.5 if is_bull else q["pct"] <= -0.5)]
+    if not aligned_quotes:
+        aligned_quotes = quotes[:2]
+    q_map = {q["sym"]: q for q in aligned_quotes}
     ordered_syms = []
     for s in (ai_info.get("top_stocks") or []):
         if s in q_map and s not in ordered_syms:
             ordered_syms.append(s)
-    for q in quotes:
+    for q in aligned_quotes:
         if q["sym"] not in ordered_syms:
             ordered_syms.append(q["sym"])
     ordered_syms = ordered_syms[:4]
@@ -5587,11 +5628,11 @@ def format_sector_wave_card(sector_name: str, direction: str, quotes: list[dict]
     return (
         f"{hdr_icon} {icon} <b>SECTOR WAVE ALERT: {sector_name.upper()} — {direction}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚡ <b>Sector Impact Score:</b> <b>{sc:+d}/100</b> | <i>{html.escape(ai_info.get('source_note', 'Live Tape'))}</i>\n"
+        f"⚡ <b>Sector Impact Score:</b> <b>{sc:+d}/100</b> | <i>{html.escape(ai_info.get('source_note', 'TODAY Verified News'))}</i>\n"
         f"📰 <b>News Reason:</b> {html.escape(ai_info.get('summary_hinglish', ''))}\n\n"
         f"🏆 <b>Top Most Impacted Stocks (Rated):</b>\n"
         + "\n".join(s_lines)
-        + f"\n\n⚠️ <i>SEBI Warning: Live sector wave + news impact estimate hai, financial advice nahi. Chased spikes me strict SL follow karein.</i>"
+        + f"\n\n⚠️ <i>SEBI Warning: Verified news + live sector move estimate hai, financial advice nahi. Chased spikes me strict SL follow karein.</i>"
     )
 
 
@@ -5601,20 +5642,35 @@ def run_sector_wave_radar_scan(
     subs: list[dict],
     force_report_chat_id: str | None = None,
 ) -> list[str]:
-    """Scans all 14 sectors every 5 min. Sends 1 consolidated card ONLY when >=2 stocks confirm a sector wave."""
+    """Scans all 14 sectors every 5 min. Sends alert ONLY when BOTH are true:
+    1. Live stock hil-chal (>=2 stocks >= ±2.5% + leader >= ±3.5%, OR sudden 5-min jump >= ±1.5% on 2+ stocks)
+    2. REAL TODAY verified news catalyst (fresh 8h local match |score|>=60 OR Gemini Search verified |score|>=65).
+    Zero price-only spam. Max 1 card per 30 min, max 3/day.
+    """
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     sent_k = f"sector_wave_sent:{today_str}"
+    global_ts_k = f"sector_wave_global_last_ts:{today_str}"
+    daily_cnt_k = f"sector_wave_daily_cnt:{today_str}"
+    now_ts = int(time.time())
+
     with DB_LOCK:
         already = set((get_state(conn, sent_k, "") or "").split(","))
         already.discard("")
+        last_global_ts = int(get_state(conn, global_ts_k, "0") or 0)
+        daily_cnt = int(get_state(conn, daily_cnt_k, "0") or 0)
+
+    if not force_report_chat_id:
+        if daily_cnt >= 3 or (last_global_ts and (now_ts - last_global_ts) < 1800):
+            return []
 
     triggered_cards: list[str] = []
     sector_snapshots: list[tuple[float, str]] = []
+    candidates: list[dict] = []
 
     for sec_name, cfg in SECTOR_RADAR_BASKETS.items():
         quotes: list[dict] = []
         for sym in cfg["stocks"]:
-            q = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(sym)
+            q = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(sym if ("." in sym or sym.startswith("^")) else f"{sym}.NS")
             if not q or float(q.get("price") or 0) <= 0:
                 continue
             pct = float(q.get("pct") or 0.0)
@@ -5628,14 +5684,12 @@ def run_sector_wave_radar_scan(
         avg_pct = sum(q["pct"] for q in quotes) / len(quotes)
         sector_snapshots.append((avg_pct, f"{cfg['icon']} <b>{sec_name}:</b> {avg_pct:+.2f}% ({quotes[0]['sym']} {quotes[0]['pct']:+.1f}%, {quotes[1]['sym']} {quotes[1]['pct']:+.1f}%)"))
 
-        # Check BULLISH wave: (>=2 stocks >= +2.0% AND leader >= +3.0%) OR sudden collective jump (>=2 stocks jumped +1.2% in 5 min)
-        bull_2 = [q for q in quotes if q["pct"] >= 2.0]
-        bull_lead = [q for q in quotes if q["pct"] >= 3.0]
-        bull_jump = [q for q in quotes if q["jump5"] >= 1.2 and q["pct"] >= 1.5]
-        # Check BEARISH wave (mirror)
-        bear_2 = [q for q in quotes if q["pct"] <= -2.0]
-        bear_lead = [q for q in quotes if q["pct"] <= -3.0]
-        bear_jump = [q for q in quotes if q["jump5"] <= -1.2 and q["pct"] <= -1.5]
+        bull_2 = [q for q in quotes if q["pct"] >= 2.5]
+        bull_lead = [q for q in quotes if q["pct"] >= 3.5]
+        bull_jump = [q for q in quotes if q["jump5"] >= 1.5 and q["pct"] >= 1.8]
+        bear_2 = [q for q in quotes if q["pct"] <= -2.5]
+        bear_lead = [q for q in quotes if q["pct"] <= -3.5]
+        bear_jump = [q for q in quotes if q["jump5"] <= -1.5 and q["pct"] <= -1.8]
 
         direction = ""
         if (len(bull_2) >= 2 and bull_lead) or len(bull_jump) >= 2:
@@ -5650,14 +5704,36 @@ def run_sector_wave_radar_scan(
             continue
 
         quotes.sort(key=lambda x: x["pct"], reverse=(direction == "BULLISH"))
-        ai_info = _research_sector_wave_with_ai(client, conn, sec_name, direction, quotes)
-        card = format_sector_wave_card(sec_name, direction, quotes, ai_info)
+        local_hits = _match_sector_local_news(conn, sec_name, direction, cfg)
+        candidates.append({
+            "sec_name": sec_name,
+            "direction": direction,
+            "quotes": quotes,
+            "avg_pct": avg_pct,
+            "dedup_tag": dedup_tag,
+            "has_local": bool(local_hits),
+        })
+
+    # Prioritize sectors that already have fresh local news, then strongest live move
+    candidates.sort(key=lambda x: (1 if x["has_local"] else 0, abs(x["avg_pct"])), reverse=True)
+
+    # Check up to top 2 candidates for REAL TODAY news catalyst; suppress everything without verified news!
+    for cand in candidates[:2]:
+        ai_info = _research_sector_wave_with_ai(client, conn, cand["sec_name"], cand["direction"], cand["quotes"])
+        if not ai_info.get("has_verified_catalyst") or not ai_info.get("summary_hinglish"):
+            # NO verified TODAY news -> SKIP silently! (Zero blind price-only spam!)
+            continue
+        card = format_sector_wave_card(cand["sec_name"], cand["direction"], cand["quotes"], ai_info)
         triggered_cards.append(card)
-        already.add(dedup_tag)
+        already.add(cand["dedup_tag"])
         with DB_LOCK:
             set_state(conn, sent_k, ",".join(sorted(already)))
+            if not force_report_chat_id:
+                set_state(conn, global_ts_k, str(now_ts))
+                set_state(conn, daily_cnt_k, str(daily_cnt + 1))
         if subs and not force_report_chat_id:
             broadcast_to_subscribers(conn, subs, card)
+        break  # Strictly max 1 card per scan cycle
 
     if force_report_chat_id:
         sector_snapshots.sort(key=lambda x: abs(x[0]), reverse=True)
@@ -5665,7 +5741,7 @@ def run_sector_wave_radar_scan(
             "📡 <b>LIVE 14-SECTOR RADAR SNAPSHOT</b>\n"
             "━━━━━━━━━━━━━━━━━━\n"
             + ("\n".join(line for _, line in sector_snapshots[:10]) if sector_snapshots else "• Live quotes updating.")
-            + ("\n\n" + "\n\n".join(triggered_cards[:2]) if triggered_cards else "\n\nℹ️ <i>Abhi koi naya multi-stock sector wave trigger nahi hua (auto-scan every 5 min: 9:25–3:05 IST).</i>")
+            + ("\n\n" + triggered_cards[0] if triggered_cards else "\n\nℹ️ <i>Abhi koi news-backed sector wave nahi hai (sirf price drift par alert nahi jata — News + Hil-Chal dono zaroori hain).</i>")
         )
         send_telegram_text(force_report_chat_id, txt)
     return triggered_cards
@@ -5694,7 +5770,7 @@ def build_fno_siren_alert(sym_raw: str, impact_score: int, category: str, summar
         lo_m, hi_m = 2.5, 5.5
     spot = float(spot_price or 0.0)
     if spot <= 0:
-        q = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(sym)
+        q = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(sym if ("." in sym or sym.startswith("^")) else f"{sym}.NS")
         spot = float((q or {}).get("price") or 0.0)
     dir_line = "🟢 <b>BULLISH → CE / Long Watch</b>" if is_bull else "🔴 <b>BEARISH → PE / Short Watch</b>"
     move_line = f"<b>{'+' if is_bull else '-'}{lo_m:.1f}% to {'+' if is_bull else '-'}{hi_m:.1f}%</b>"
