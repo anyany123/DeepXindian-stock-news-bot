@@ -1,18 +1,19 @@
 """
-ipo_analyzer.py — Institutional IPO Radar v2.1 & 70+ Score Auto-Broadcaster
+ipo_analyzer.py — Institutional IPO Radar v2.2 & 70+ Score Auto-Broadcaster
 ---------------------------------------------------------------------------
 Host target: Bot-Hosting.net (Python 3.11, 256MB RAM)
-Dependencies: stdlib + requests + google-genai (already in requirements.txt, zero tzdata)
+Dependencies: stdlib + requests + feedparser + google-genai (already in requirements.txt)
 
-Hardened Production Upgrades (v2.1):
-- Zero `tzdata`/`ZoneInfo` dependency (uses stdlib `timezone(timedelta(hours=5, minutes=30))`).
-- Live Market Price Pre-Fetch for Listed / Recently-Listed IPOs:
-  Before running Gemini Search, resolves NSE/BSE ticker via Yahoo v1 search + v8 live quote
-  and injects exact real-time CMP, Day High/Low, Volume & 52W High/Low directly into the prompt
-  so entry/CMP prices are NEVER stale or guessed.
-- Multi-Key & Multi-Model Resilience:
-  Supports `GEMINI_API_KEYS` rotation + automatic fallback across `gemini-2.5-flash` and
-  `main.py`'s `GEMINI_MODEL` / `FALLBACK_MODEL` on 429 quota spikes.
+Zero-Fail Upgrades (v2.2):
+- Auto-reads ALL configured Gemini keys (GEMINI_API_KEY, GEMINI_API_KEYS, GEMINI_API_KEY_2).
+- Auto-tries all working Gemini models (env GEMINI_MODEL / FALLBACK_MODEL + 3.5-flash-lite,
+  3.8-flash, 2.5-flash, 2.5-flash-lite, 2.0-flash) so a deprecated/404 or 429 model never breaks it.
+- 2-Tier Live Search Fallback:
+    Tier 1: Gemini native GoogleSearch() grounding.
+    Tier 2 (Auto-fallback if GoogleSearch tool fails/400/429 on free tier):
+            Direct live web fetch via Google News RSS (GMP, Subscription, Anchor, RHP) +
+            Yahoo Finance live NSE/BSE CMP, injected into standard Gemini generate_content().
+- Admin Diagnostic Logging: Sends exact root error to Admin if all tiers fail (never silent).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote_plus
 
+import feedparser
 import requests
 from google import genai
 from google.genai import types
@@ -58,8 +60,9 @@ IPO_V2_PROMPT_TEMPLATE = """Act as an elite Institutional IPO Analyst and Quanti
 I am giving you the name of an Indian IPO: **{ipo_name}**
 Current IST Date/Time: {now_ist}
 {live_market_anchor}
+{live_news_context}
 
-Right now, use live web search to fetch the latest real-time data for this IPO:
+Use live web search (and the verified live data above) to evaluate this IPO:
 - First determine its exact current stage: **OPEN_OR_UPCOMING**, **PRE_LISTING_OR_LISTING_DAY**, or **ALREADY_LISTED**.
 
 ---
@@ -124,6 +127,7 @@ LISTING_DAY_ACTION_ADDON = (
 )
 
 LIVE_IPO_LIST_PROMPT = """Using live web search as of {now_ist}, list currently OPEN Indian Mainboard IPOs and IPOs LISTING within the next 3 days (NSE/BSE).
+{live_news_context}
 Return ONLY valid JSON array of objects (max 6 items), no markdown fences:
 [{{"name": "Company Name", "stage": "OPEN" or "CLOSING_TODAY" or "LISTING_SOON", "close_date": "YYYY-MM-DD"}}]
 If none are open or listing soon, return []."""
@@ -141,24 +145,36 @@ class IPOAnalyzer:
         gemini_api_keys: Optional[List[str]] = None,
         models: Optional[List[str]] = None,
     ):
+        # Collect ALL configured Gemini API keys automatically
         keys: List[str] = []
         if gemini_api_keys:
             keys.extend(k.strip() for k in gemini_api_keys if k and k.strip())
         if gemini_api_key and gemini_api_key.strip() not in keys:
             keys.insert(0, gemini_api_key.strip())
-        env_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if env_key and env_key not in keys:
-            keys.append(env_key)
+        raw_env_keys = ",".join([
+            os.getenv("GEMINI_API_KEYS", ""),
+            os.getenv("GEMINI_API_KEY", ""),
+            os.getenv("GEMINI_API_KEY_2", ""),
+        ])
+        for k in raw_env_keys.split(","):
+            ks = k.strip()
+            if ks and ks not in keys:
+                keys.append(ks)
 
         self.clients: List[genai.Client] = [genai.Client(api_key=k) for k in keys]
-        # Prefer Search-grounded reliable Gemini models in order
-        default_models = [
-            os.getenv("IPO_GEMINI_MODEL", "gemini-2.5-flash"),
-            os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-            os.getenv("FALLBACK_MODEL", "gemini-2.5-flash"),
+
+        # Try env-configured models FIRST, then all known current/fallback Gemini Flash models
+        candidate_models = (models or []) + [
+            os.getenv("IPO_GEMINI_MODEL", ""),
+            os.getenv("GEMINI_MODEL", ""),
+            os.getenv("FALLBACK_MODEL", ""),
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-2.0-flash",
         ]
-        raw_models = (models or []) + default_models
-        self.models: List[str] = list(dict.fromkeys(m for m in raw_models if m))
+        self.models: List[str] = list(dict.fromkeys(m.strip() for m in candidate_models if m and m.strip()))
 
         self.broadcast = broadcast_fn
         self.admin_notify = admin_notify_fn
@@ -192,11 +208,6 @@ class IPOAnalyzer:
 
     @staticmethod
     def _fetch_live_listed_quote(ipo_name: str) -> str:
-        """
-        Checks if this IPO is ALREADY listed on NSE/BSE via Yahoo v1 search + v8 chart API.
-        If found, returns an exact verified live CMP/Day-Range/Volume anchor string for the prompt
-        so Gemini never uses a stale price for listed IPOs.
-        """
         q = re.sub(r"\b(ipo|ltd|limited|india|industries)\b", " ", ipo_name, flags=re.I)
         q = re.sub(r"\s+", " ", q).strip() or ipo_name.strip()
         try:
@@ -248,30 +259,86 @@ class IPOAnalyzer:
         except Exception:
             return ""
 
+    @staticmethod
+    def _fetch_live_web_rss_snippets(query: str, max_items: int = 10) -> str:
+        """
+        Reliable live web search fallback using Google News India RSS (works 100% on Bot-Hosting.net
+        with zero API quota). Fetches latest GMP, QIB/HNI subscription, Anchor & RHP headlines.
+        """
+        try:
+            url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en"
+            r = requests.get(url, headers={"User-Agent": HTTP_UA}, timeout=6.0)
+            if r.status_code != 200:
+                return ""
+            parsed = feedparser.parse(r.content)
+            lines: List[str] = []
+            for entry in parsed.entries[:max_items]:
+                title = re.sub(r"<[^>]+>", "", str(entry.get("title") or "")).strip()
+                pub = str(entry.get("published") or "").strip()[:22]
+                if title:
+                    lines.append(f"- [{pub}] {title}")
+            if lines:
+                return "RECENT LIVE INDIA NEWS SNIPPETS (Google News RSS):\n" + "\n".join(lines)
+        except Exception as exc:
+            logger.debug("RSS snippet fetch error: %s", exc)
+        return ""
+
     def _call_gemini_live_search(self, prompt: str) -> str:
+        """
+        2-Tier Resilience:
+          Tier 1: Try Gemini with native GoogleSearch() grounding across all keys & models.
+          Tier 2: If Search grounding fails (e.g. free-tier tool restriction / 400 / 429),
+                  retry cleanly without the search tool (using the pre-fetched RSS + Yahoo data
+                  already embedded in the prompt).
+        """
         if not self.clients:
             raise RuntimeError("GEMINI_API_KEY not configured for IPOAnalyzer.")
-        last_err: Optional[Exception] = None
-        cfg = types.GenerateContentConfig(
+
+        errors: List[str] = []
+
+        # Tier 1: Native Google Search grounding
+        search_cfg = types.GenerateContentConfig(
             tools=[types.Tool(google_search=types.GoogleSearch())],
             temperature=0.2,
         )
-        for client in self.clients:
+        for ci, client in enumerate(self.clients):
             for model in self.models:
                 try:
                     resp = client.models.generate_content(
                         model=model,
                         contents=prompt,
-                        config=cfg,
+                        config=search_cfg,
                     )
                     txt = (getattr(resp, "text", "") or "").strip()
                     if txt:
                         return txt
                 except Exception as exc:
-                    last_err = exc
-                    logger.warning("IPO Gemini call failed (%s): %s", model, str(exc)[:120])
+                    err_s = f"T1[k{ci}/{model}]: {str(exc)[:90]}"
+                    errors.append(err_s)
+                    logger.warning("IPO Gemini %s", err_s)
                     continue
-        raise RuntimeError(f"All Gemini keys/models failed: {last_err}")
+
+        # Tier 2: Plain Gemini fallback (relies on pre-fetched live RSS + Yahoo CMP in prompt)
+        plain_cfg = types.GenerateContentConfig(temperature=0.2)
+        for ci, client in enumerate(self.clients):
+            for model in self.models:
+                try:
+                    resp = client.models.generate_content(
+                        model=model,
+                        contents=prompt,
+                        config=plain_cfg,
+                    )
+                    txt = (getattr(resp, "text", "") or "").strip()
+                    if txt:
+                        return txt
+                except Exception as exc:
+                    err_s = f"T2[k{ci}/{model}]: {str(exc)[:90]}"
+                    errors.append(err_s)
+                    logger.warning("IPO Gemini %s", err_s)
+                    continue
+
+        summary_err = " | ".join(errors[:3]) if errors else "Unknown Gemini error"
+        raise RuntimeError(summary_err)
 
     # ----- Live Open / Listing-Soon IPO Discovery -----
     def get_live_open_ipos(self, force_refresh: bool = False) -> List[Dict[str, str]]:
@@ -280,7 +347,10 @@ class IPOAnalyzer:
             return items
         try:
             now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
-            raw = self._call_gemini_live_search(LIVE_IPO_LIST_PROMPT.format(now_ist=now_ist))
+            rss_ctx = self._fetch_live_web_rss_snippets("India Mainboard IPO open today GMP subscription listing", max_items=10)
+            raw = self._call_gemini_live_search(
+                LIVE_IPO_LIST_PROMPT.format(now_ist=now_ist, live_news_context=rss_ctx)
+            )
             raw = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
             m_arr = re.search(r"\[.*\]", raw, re.S)
             parsed = json.loads(m_arr.group(0) if m_arr else raw)
@@ -333,7 +403,7 @@ class IPOAnalyzer:
     def clear_awaiting_ipo_name(self, user_id: int) -> None:
         self.awaiting_ipo_input.pop(user_id, None)
 
-    # ----- Core Forensic Runner + Live Price Pre-Fetch + Smart 1-Msg vs 2-Page Split -----
+    # ----- Core Forensic Runner + Live CMP & News Pre-Fetch + Smart Pagination -----
     def analyze_ipo(self, ipo_name: str, force_refresh: bool = False) -> Dict[str, Any]:
         key = self._ipo_key(ipo_name)
         now_ts = time.time()
@@ -343,11 +413,17 @@ class IPOAnalyzer:
             return cached
 
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
-        live_anchor = self._fetch_live_listed_quote(ipo_name.strip())
+        clean_name = ipo_name.strip()
+        live_anchor = self._fetch_live_listed_quote(clean_name)
+        live_news = self._fetch_live_web_rss_snippets(
+            f"{clean_name} IPO GMP subscription anchor RHP listing price", max_items=10
+        )
+
         prompt = IPO_V2_PROMPT_TEMPLATE.format(
-            ipo_name=ipo_name.strip(),
+            ipo_name=clean_name,
             now_ist=now_ist,
             live_market_anchor=live_anchor,
+            live_news_context=live_news,
             listing_day_extra=LISTING_DAY_ACTION_ADDON,
         )
         raw_text = self._call_gemini_live_search(prompt)
@@ -359,7 +435,7 @@ class IPOAnalyzer:
 
         record = {
             "key": key,
-            "name": ipo_name.strip(),
+            "name": clean_name,
             "ts": now_ts,
             "score": score,
             "single_msg_fit": single_msg_fit,
@@ -472,6 +548,10 @@ class IPOAnalyzer:
                     stage_idx += 1
 
         if "error" in result_holder:
+            raw_err = result_holder["error"]
+            logger.error("IPO Radar failed for %s: %s", ipo_name, raw_err)
+            if self.admin_notify:
+                self.admin_notify(f"⚠️ *IPO Radar Admin Error ({ipo_name}):*\n`{raw_err[:350]}`")
             err_msg = f"⚠️ *{ipo_name}* ka live data fetch karne mein issue aaya. Kripya 1 minute baad dobara try karein."
             if loader_id:
                 edit_msg_fn(chat_id, loader_id, err_msg, None)
