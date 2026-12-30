@@ -6,7 +6,9 @@ Engineered for 24/7 operation on 256MB RAM (Python 3.11):
 - 35-Second Media, RBI, PIB & Global Cycle (Strict 5-Min Freshness Gate for Instant Alerts)
 - Crystal-Clear Performance Separation: Daily Picks | 4 PM Report | Yesterday | Weekly (Day-by-Day) | Monthly Timeline
 - Self-Learning AI Catalyst Brain (Auto-learns at 4:05 PM IST from Target Hits, SL Hits & Daily 10-20% Circuit Gainers)
-- Clean 6-Button Main Menu + 6 Live Institutional Scanners + Universal Stock/Company Deep Research & Charts
+- V4 Institutional F&O Sniper Add-On (`fno_sniper.py` — Sub-3s News Fast-Track, Live Trailing SL, 4:10 PM Admin Brain)
+- Institutional IPO Radar v2.0 Add-On (`ipo_analyzer.py` — 8-Pillar Scorecard, Live Timer, 2:30 PM 70+ Auto-Broadcast)
+- Clean Main Menu + 6 Live Institutional Scanners + Universal Stock/Company Deep Research & Charts
 
 Requirements:
     pip install google-genai feedparser requests pydantic pypdf
@@ -38,6 +40,16 @@ import requests
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
+
+try:
+    from fno_sniper import FnOSniper
+except Exception:
+    FnOSniper = None  # type: ignore
+
+try:
+    from ipo_analyzer import IPOAnalyzer
+except Exception:
+    IPOAnalyzer = None  # type: ignore
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -122,7 +134,6 @@ ROUTINE_NOISE_KEYWORDS = (
     "esop", "allotment of equity shares under", "credit rating reaffirmed",
     "reaffirmed", "intimation of board meeting", "clarification on price movement",
     "clarification on volume", "outcome of agm", "notice of agm", "notice of egm",
-    # Media fluff / listicles that burn Gemini quota without hard company catalysts
     "stocks to watch", "buzzing stocks", "top gainers", "top losers",
     "share price today", "market live", "sensex today", "nifty today",
     "opening bell", "closing bell", "morning scan", "mid-day",
@@ -220,11 +231,14 @@ DB_LOCK = threading.RLock()
 _CACHE_LOCK = threading.Lock()
 _QUOTE_CACHE: dict[str, tuple[float, dict]] = {}
 _FUND_CACHE: dict[str, tuple[float, dict]] = {}
-# Lightweight requests.Session() to save ~40MB RAM on 256MB hosts (cloud IPs hit NSE 403 regardless of TLS)
 _NSE_SESSION = requests.Session()
 _NSE_USING_CFFI = False
 _NSE_COOKIE_TS = 0.0
 _NSE_LOCK = threading.Lock()
+
+# Global modular add-on instances (initialized cleanly in main())
+_FNO_SNIPER = None
+_IPO_ANALYZER = None
 
 
 def _nse_warm_cookies(force: bool = False) -> None:
@@ -240,6 +254,8 @@ def _nse_warm_cookies(force: bool = False) -> None:
             _NSE_COOKIE_TS = time.time()
         except Exception:
             pass
+
+
 _GEMINI_LOCK = threading.Lock()
 _DEDUP_LOCK = threading.Lock()
 _GEMINI_COOLDOWN_UNTIL = 0.0
@@ -803,7 +819,6 @@ def is_duplicate_stock_event(
     company_name: str = "",
     summary: str = "",
 ) -> bool:
-    """Ironclad 24h cross-source deduplicator: blocks same news from 2nd/3rd source regardless of ticker/phrasing, allows genuinely new events on same stock."""
     cstem = _company_stem(company_name)
     full_txt = f"{headline or ''} {summary or ''}".lower()
     topic = _extract_event_topic(full_txt, category)
@@ -824,12 +839,10 @@ def is_duplicate_stock_event(
 
     for prev_topic, prev_cat, prev_hl in rows:
         prev_hl_s = prev_hl or ""
-        # 1. Exact same event topic on the same company within 24h (e.g. Promoter 20% stake hike on BSE -> Moneycontrol -> ET)
         if prev_topic and prev_topic == topic:
             return True
         if prev_cat == category and category in ("Promoter / FII-DII", "Results / Turnaround", "Rating / USFDA / Index", "Governance Red Flag"):
             return True
-        # 2. Text similarity / Jaccard overlap
         sim = difflib.SequenceMatcher(None, norm_hl[:180], prev_hl_s[:180]).ratio()
         if sim >= 0.48:
             return True
@@ -838,7 +851,6 @@ def is_duplicate_stock_event(
             jacc = len(tokens_new & toks_prev) / max(1, len(tokens_new | toks_prev))
             if jacc >= 0.34:
                 return True
-        # 3. Overlapping specific numbers (e.g. 20%, 500 Cr) on same company
         nums_prev = set(re.findall(r"\d+(?:\.\d+)?", prev_hl_s))
         if nums_new and nums_prev and (nums_new & nums_prev) and prev_cat == category:
             return True
@@ -869,6 +881,15 @@ def record_sent_stock_event(
 # Telegram Delivery Helpers (Parallel Broadcast < 0.3s)
 # ---------------------------------------------------------------------------
 
+def _md_to_tg_html(text: str) -> str:
+    """Converts lightweight Markdown (*bold*, **bold**, `code`) from add-on modules into safe Telegram HTML."""
+    s = html.escape(text or "")
+    s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
+    s = re.sub(r"(?<!\*)\*([^\*\n]+?)\*(?!\*)", r"<b>\1</b>", s)
+    s = re.sub(r"`([^`\n]+?)`", r"<code>\1</code>", s)
+    return s
+
+
 def send_telegram_text(chat_id: str, text: str, reply_markup: dict | None = None) -> bool:
     if not TELEGRAM_BOT_TOKEN or not chat_id:
         return False
@@ -894,6 +915,32 @@ def send_telegram_text(chat_id: str, text: str, reply_markup: dict | None = None
     return False
 
 
+def send_telegram_text_get_id(chat_id: str | int, text: str, reply_markup: dict | None = None) -> int | None:
+    """Sends a Telegram HTML message and returns its message_id (used for live IPO progress timer edits)."""
+    if not TELEGRAM_BOT_TOKEN or not chat_id:
+        return None
+    payload: dict = {
+        "chat_id": str(chat_id),
+        "text": text[:4050],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json=payload, timeout=10)
+        if r.status_code == 200:
+            return r.json().get("result", {}).get("message_id")
+        if r.status_code == 400 and "can't parse entities" in r.text.lower():
+            payload.pop("parse_mode", None)
+            r2 = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", json=payload, timeout=10)
+            if r2.status_code == 200:
+                return r2.json().get("result", {}).get("message_id")
+    except Exception as exc:
+        logger.warning("Telegram send_get_id error: %s", exc)
+    return None
+
+
 def send_telegram_photo_url(chat_id: str, photo_url: str, caption: str = "") -> bool:
     if not TELEGRAM_BOT_TOKEN or not chat_id:
         return False
@@ -908,14 +955,14 @@ def send_telegram_photo_url(chat_id: str, photo_url: str, caption: str = "") -> 
         return False
 
 
-def edit_telegram_text(chat_id: str, message_id: int | None, text: str, reply_markup: dict | None = None) -> bool:
+def edit_telegram_text(chat_id: str | int, message_id: int | None, text: str, reply_markup: dict | None = None) -> bool:
     """Edits an existing Telegram message in place (smooth pagination); falls back to sending a new message."""
     if not message_id or not TELEGRAM_BOT_TOKEN:
-        return send_telegram_text(chat_id, text, reply_markup=reply_markup)
+        return send_telegram_text(str(chat_id), text, reply_markup=reply_markup)
     payload: dict = {
-        "chat_id": chat_id,
+        "chat_id": str(chat_id),
         "message_id": int(message_id),
-        "text": text,
+        "text": text[:4050],
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
@@ -933,7 +980,7 @@ def edit_telegram_text(chat_id: str, message_id: int | None, text: str, reply_ma
             return True
     except Exception:
         pass
-    return send_telegram_text(chat_id, text, reply_markup=reply_markup)
+    return send_telegram_text(str(chat_id), text, reply_markup=reply_markup)
 
 
 def answer_callback_query(cb_id: str, text: str = "") -> None:
@@ -990,8 +1037,6 @@ def _trim_ram() -> None:
 def _cache_set(store: dict, key: str, val: dict) -> None:
     with _CACHE_LOCK:
         if len(store) > 80:
-            now = time.time()
-            # Drop oldest half instead of keeping 350 heavy dicts
             keys_sorted = sorted(store.keys(), key=lambda k: store[k][0])
             for k in keys_sorted[: max(1, len(keys_sorted) // 2)]:
                 store.pop(k, None)
@@ -1051,7 +1096,6 @@ def fetch_stock_fundamentals(symbol_base: str) -> dict:
         if r.status_code == 200:
             txt = r.text
             def _grab(label: str) -> str:
-                # Strictly anchor to Screener ratio <li> so ROE never grabs Market Cap / Profit numbers
                 pat_li = rf'<span class="name">\s*{re.escape(label)}\s*</span>\s*<span class="nowrap value">.*?<span class="number">([^<]+)</span>'
                 m = re.search(pat_li, txt, re.S | re.I)
                 return m.group(1).strip() if m else ""
@@ -1327,7 +1371,6 @@ def resolve_indian_stock_via_yahoo(query: str) -> tuple[str, str] | None:
 # ---------------------------------------------------------------------------
 
 def parse_exchange_datetime_epoch(raw_dt: str) -> int:
-    """Parses IST/RFC exchange timestamps accurately. Returns 0 on unknown/missing date (NEVER fakes now())."""
     if not raw_dt:
         return 0
     s = str(raw_dt).strip()
@@ -1374,7 +1417,6 @@ def format_published_ist(entry: dict) -> str:
 
 
 def is_stale_event_in_text(text: str) -> bool:
-    """Rejects ANY delayed disclosure or recap (BSE, NSE, Media, PDF) whose trade/event date is >= 1 day old."""
     t = (text or "").lower()
     if re.search(r"\b(\d+\s+days?\s+ago|yesterday|last\s+week)\b", t):
         return True
@@ -1384,7 +1426,6 @@ def is_stale_event_in_text(text: str) -> bool:
         diff = (today_dt - dt).days
         return 1 <= diff <= 60
 
-    # 1. '10 Dec', '10-Dec-2026', '10 Dec 2026'
     for m in re.finditer(r"\b(\d{1,2})[-\s/](jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:[-,\s/]+(20\d{2}))?\b", t):
         try:
             dt = datetime.strptime(f"{int(m.group(1)):02d}-{m.group(2)[:3].title()}-{int(m.group(3)) if m.group(3) else today_dt.year}", "%d-%b-%Y").replace(tzinfo=IST)
@@ -1392,7 +1433,6 @@ def is_stale_event_in_text(text: str) -> bool:
                 return True
         except Exception:
             pass
-    # 2. 'December 10', 'December 10, 2026'
     for m in re.finditer(r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2})(?:,\s*(20\d{2}))?\b", t):
         try:
             dt = datetime.strptime(f"{int(m.group(2)):02d}-{m.group(1)[:3].title()}-{int(m.group(3)) if m.group(3) else today_dt.year}", "%d-%b-%Y").replace(tzinfo=IST)
@@ -1400,7 +1440,6 @@ def is_stale_event_in_text(text: str) -> bool:
                 return True
         except Exception:
             pass
-    # 3. Numeric Indian dates: '10/12/2026', '10-12-2026', '10.12.2026'
     for m in re.finditer(r"\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b", t):
         try:
             dt = datetime.strptime(f"{int(m.group(1)):02d}-{int(m.group(2)):02d}-{int(m.group(3))}", "%d-%m-%Y").replace(tzinfo=IST)
@@ -1408,7 +1447,6 @@ def is_stale_event_in_text(text: str) -> bool:
                 return True
         except Exception:
             pass
-    # 4. ISO dates: '2026-12-10'
     for m in re.finditer(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", t):
         try:
             dt = datetime.strptime(f"{int(m.group(1))}-{int(m.group(2)):02d}-{int(m.group(3)):02d}", "%Y-%m-%d").replace(tzinfo=IST)
@@ -1506,13 +1544,11 @@ def fetch_feed_entries(feed: dict[str, str], limit: int = 18) -> list[dict]:
 
 
 def should_analyze(item: dict) -> bool:
-    """Zero-API-cost 50+ potential gate: blocks routine filings & media fluff BEFORE calling Gemini."""
     blob = f"{item.get('title', '')} {item.get('summary', '')}".lower()
     if FILTER_ROUTINE_NOISE and any(k in blob for k in ROUTINE_NOISE_KEYWORDS):
         return False
     if item.get("kind") == "policy":
         return any(k in blob for k in POLICY_RELEVANCE_KEYWORDS)
-    # Require an actual high-impact catalyst keyword even for insider/event feeds
     return any(k in blob for k in HIGH_IMPACT_KEYWORDS)
 
 
@@ -1521,12 +1557,10 @@ def should_analyze(item: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 def score_item_offline_fallback(idx: int, item: dict) -> NewsAnalysis:
-    """Zero-API-quota rule-based scorer used automatically when Gemini hits 429 rate limit."""
     title = (item.get("title") or "").strip()
     summary = (item.get("summary") or "").strip()
     blob = f"{title} {summary}".lower()
 
-    # Extract company name & ticker best-effort
     comp = title.split(":")[0].split("-")[0].strip()[:45] or "Market Update"
     m_sym = re.search(r"\(([A-Z0-9]{2,15})\)", title)
     sym = m_sym.group(1) if m_sym else re.sub(r"[^A-Z0-9]", "", comp.upper())[:10] or "NEWS"
@@ -1609,7 +1643,6 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
         "   4) Clean USFDA Final Approval/EIR OR MSCI Standard Index Inclusion\n"
         "   5) Large Promoter Open-Market Buying (>=Rs 10 Cr)\n"
         "- +75..+91: Strong 1-2 day FRESH catalyst (order >=10-25% of mcap, profit beat, USFDA approval, major rating upgrade, big promoter buying). NEVER give 75+ to recap articles describing an already-happened rally!\n"
-
         "- +50..+74: 1-month bullish catalyst (solid order win, promoter open-market buying, rating upgrade)\n"
         "- +25..+49: Medium-term bullish (MoU capped strictly at <= +25, routine expansion)\n"
         "- -1..-100: Negative mirror; Governance Red Flags (fraud, auditor/CFO resignation, NCLT, default, SEBI ban, promoter pledge/sale) MUST be -75 to -100 with is_red_flag=true.\n"
@@ -1656,7 +1689,6 @@ def analyze_batch(client: genai.Client, batch: list[dict]) -> list[NewsAnalysis]
 
 
 def format_flash_alert(item: dict, a: NewsAnalysis) -> str:
-    """Zero-blocking flash alert formatter; fetches live Entry/Target/SL ONLY for rare >=92 Jackpot alerts."""
     dot = "🟢" if a.impact_score >= 0 else "🔴"
     pub_ist = format_published_ist(item)
     sym_clean = re.sub(r"[^A-Z0-9]", "", (a.ticker_or_code or "").upper())
@@ -1720,7 +1752,6 @@ def format_flash_alert(item: dict, a: NewsAnalysis) -> str:
 
 
 def parse_watchlist_entries(wl: str) -> list[tuple[str, str]]:
-    """Parses watchlists separated by comma, semicolon, or newline; auto-heals 'Name (TICKER)' legacy rows."""
     out: list[tuple[str, str]] = []
     seen_syms: set[str] = set()
     for part in re.split(r"[,;\n]+", wl or ""):
@@ -1730,7 +1761,6 @@ def parse_watchlist_entries(wl: str) -> list[tuple[str, str]]:
         if "|" in p:
             n, s = p.split("|", 1)
             n, s = n.strip(), s.strip().upper()
-            # Heal legacy 'Name (TICKER)|NAME (TICKER)' entries where s itself contains parens or semicolon
             m_paren_n = re.match(r"^(.+?)\s*\(([A-Za-z0-9&.\-]{2,20})\)\s*$", n)
             if m_paren_n:
                 n, s = m_paren_n.group(1).strip(), m_paren_n.group(2).strip().upper()
@@ -1845,7 +1875,6 @@ def classify_catalyst_from_text(text: str) -> str:
 
 
 def send_admin_only_text(text: str, reply_markup: dict | None = None) -> None:
-    """Sends deep AI Brain learning summaries & instant outcome cards ONLY to ADMIN_CHAT_IDS."""
     if not ADMIN_CHAT_IDS:
         return
     for admin_id in ADMIN_CHAT_IDS:
@@ -1878,7 +1907,6 @@ _SECTOR_THEME_KEYWORDS: dict[str, tuple[str, ...]] = {
 
 
 def classify_sector_theme(text: str, symbol: str = "") -> str:
-    """Maps a stock/headline to an emerging NSE sector or theme bucket."""
     hay = f" {symbol or ''} {text or ''} ".lower()
     for theme, kws in _SECTOR_THEME_KEYWORDS.items():
         if any(k in hay for k in kws):
@@ -1905,7 +1933,6 @@ def _fetch_nifty_pct_today() -> float:
 
 
 def _format_elapsed_duration(pick_date_str: str, created_at_ts: int) -> tuple[int, float, str]:
-    """Returns (days_elapsed, hours_elapsed, Hinglish readable label)."""
     now_ts = int(time.time())
     if created_at_ts and created_at_ts > 0:
         hours = max(0.1, round((now_ts - int(created_at_ts)) / 3600.0, 1))
@@ -1938,10 +1965,6 @@ def analyze_pick_outcome_and_learn(
     nifty_pct: float | None = None,
     send_instant_admin: bool = False,
 ) -> dict | None:
-    """
-    Deep outcome analyzer for BOTH TARGET_HIT (boost similar calls) and SL_HIT / weak picks (reduce similar calls).
-    pick_row: (id, pick_date, symbol, company_name, status, category, pct_change, reason, created_at, entry_price, target_price, sl_price, last_price)
-    """
     pid, pdate, sym, cname, st, cat, pct_chg, reason, created_ts, entry_p, tgt_p, sl_p, last_p = pick_row
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     now_ts = int(time.time())
@@ -1957,7 +1980,6 @@ def analyze_pick_outcome_and_learn(
     theme = classify_sector_theme(f"{cname} {reason}", sym)
 
     if st == "TARGET_HIT":
-        # Boost winning catalyst weight so similar high-conviction calls increase
         update_catalyst_weight(conn, cat, is_win=True)
         if days_hit <= 1 and vol_r >= 1.5:
             win_pattern = "fast_volume_breakout"
@@ -2019,7 +2041,6 @@ def analyze_pick_outcome_and_learn(
         return result
 
     else:
-        # SL_HIT or flat/weak call — analyze failure & tighten rules
         if st == "SL_HIT":
             update_catalyst_weight(conn, cat, is_loss=True)
 
@@ -2096,7 +2117,6 @@ def analyze_pick_outcome_and_learn(
 
 
 def _scan_big_movers_rss(conn: sqlite3.Connection, today_str: str) -> tuple[list[dict], list[dict]]:
-    """Scans daily 10% / 15% / 20% UP and DOWN movers from Indian market RSS feeds & tags themes."""
     up_movers: list[dict] = []
     down_movers: list[dict] = []
     now_ts = int(time.time())
@@ -2157,7 +2177,6 @@ def _scan_big_movers_rss(conn: sqlite3.Connection, today_str: str) -> tuple[list
 
 
 def _detect_sector_theme_boosts(conn: sqlite3.Connection, today_str: str) -> list[dict]:
-    """Detects sector/category momentum clusters (>=2 big movers in same theme within 7 days)."""
     cutoff = int(time.time()) - (7 * 86400)
     with DB_LOCK:
         rows = conn.execute(
@@ -2207,13 +2226,11 @@ def _detect_sector_theme_boosts(conn: sqlite3.Connection, today_str: str) -> lis
 
 
 def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Connection, send_admin_summary: bool = True) -> None:
-    """Runs daily at 4:05 PM IST: deep Target/SL learning, 10-20% UP/DOWN movers, theme boosts & admin-only summary."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     nifty_pct = _fetch_nifty_pct_today()
     win_insights: list[dict] = []
     loss_insights: list[dict] = []
 
-    # 1. Deep Winning Analysis for newly hit TARGET_HIT picks
     try:
         with DB_LOCK:
             win_rows = conn.execute(
@@ -2233,7 +2250,6 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
     except Exception as exc:
         logger.warning("Target-hit self-learning error: %s", exc)
 
-    # 2. Deep Post-Mortem for SL_HIT and weak/flat today picks
     try:
         with DB_LOCK:
             missed_rows = conn.execute(
@@ -2258,7 +2274,6 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
     except Exception as exc:
         logger.warning("Post-mortem self-learning error: %s", exc)
 
-    # 3. Any older TARGET/SL rows scored check
     with DB_LOCK:
         unscored = conn.execute(
             "SELECT id, category, status FROM stock_picks_history WHERE status IN ('TARGET_HIT', 'SL_HIT') AND COALESCE(learned_scored, 0) = 0"
@@ -2269,13 +2284,9 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
             conn.execute("UPDATE stock_picks_history SET learned_scored = 1 WHERE id = ?", (pid,))
             conn.commit()
 
-    # 4. Daily 10% / 15% / 20% UP & DOWN movers
     up_movers, down_movers = _scan_big_movers_rss(conn, today_str)
-
-    # 5. Emerging Sector / Theme Boost Signal Detection (e.g. Cyber Security, Defence, Railway)
     theme_signals = _detect_sector_theme_boosts(conn, today_str)
 
-    # 6. Admin-Only Deep Summary Card
     if send_admin_summary:
         with DB_LOCK:
             top_wts = conn.execute(
@@ -2336,7 +2347,6 @@ def run_daily_self_learning_engine(client: genai.Client | None, conn: sqlite3.Co
 
 
 def run_5yr_historical_backtest(conn: sqlite3.Connection, chat_id: str | None = None) -> str:
-    """Backtests VCP Base Breakout, Contrarian Dip, and FOMO Trap on 5 years of real NSE daily data."""
     vcp_w = vcp_l = con_w = con_l = fomo_w = fomo_l = 0
 
     def _bt_one(item):
@@ -2425,7 +2435,6 @@ def run_5yr_historical_backtest(conn: sqlite3.Connection, chat_id: str | None = 
     set_state(conn, "backtest_5y_summary", summary)
     set_state(conn, "backtest_5y_done", datetime.now(IST).strftime("%Y-%m-%d"))
 
-    # Feed real 5Y edge into catalyst weights
     if (vcp_w + vcp_l) > 0:
         edge = (vcp_w / (vcp_w + vcp_l))
         with DB_LOCK:
@@ -2516,7 +2525,6 @@ def status_badge(status: str) -> str:
 
 
 def refresh_open_picks_performance(conn: sqlite3.Connection, client: genai.Client | None = None, notify_admin_on_exit: bool = False) -> None:
-    """Parallel live tracker: records exact peak_price, peak_pct, peak_date, hit_date & days_to_hit."""
     cutoff = int(time.time()) - (35 * 86400)
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     today_dt = datetime.strptime(today_str, "%Y-%m-%d")
@@ -2557,7 +2565,6 @@ def refresh_open_picks_performance(conn: sqlite3.Connection, client: genai.Clien
         age_sec = int(time.time()) - int(created_ts or 0)
         is_same_day_fresh = (pdate == today_str and (hhmm_chk < 917 or age_sec < 900))
         if is_same_day_fresh:
-            # Guard against opening-tick glitches / stale entry prices falsely firing TARGET_HIT or SL_HIT
             if new_st in ("TARGET_HIT", "SL_HIT") or day_hi >= tgt or day_lo <= sl:
                 logger.warning("Skipping premature/stale hit check for %s (entry=%.2f, cur=%.2f, hi=%.2f, age=%ds)", sym, entry, cur_p, day_hi, age_sec)
             new_st = "OPEN"
@@ -2610,7 +2617,6 @@ def refresh_open_picks_performance(conn: sqlite3.Connection, client: genai.Clien
 
 
 def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) -> list[dict]:
-    """Returns today's saved picks if already generated; else builds clean, anti-repeat, anti-FOMO Top Picks."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     with DB_LOCK:
         existing = conn.execute(
@@ -2631,7 +2637,6 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
             for r in existing
         ]
 
-    # 7-day strict anti-repeat block on stocks that already hit TARGET_HIT or SL_HIT
     cutoff_7d = int(time.time()) - (7 * 86400)
     cutoff_14d = int(time.time()) - (14 * 86400)
     with DB_LOCK:
@@ -2687,7 +2692,6 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
             "weighted_score": score * wt, "reason": (summ or "")[:140],
         })
 
-    # Supplement with Contrarian / VCP Universe if news pool < 10
     if len(candidates) < 10:
         for cname, sym, mcap in CONTRARIAN_UNIVERSE:
             if sym in seen_syms or sym in recent_winners:
@@ -2705,19 +2709,15 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
         tech = compute_technical_profile(c["symbol"])
         if not tech or tech["cmp"] <= 5:
             return None
-        # Skip post-bonus allotment trading day traps (like CHOICEIN 1:1 bonus unlocking)
         low_rsn = (c.get("reason") or "").lower()
         if any(k in low_rsn for k in ("bonus allotment", "allotted bonus", "ex-bonus", "bonus equity shares")):
             return None
-        # Cross-verify REAL live LTP (NSE Direct FIRST, then Yahoo fallback!)
         live_q = fetch_nse_live_equity_quote(c["symbol"]) or fetch_yahoo_quote_details(f"{c['symbol']}.NS") or fetch_yahoo_quote_details(f"{c['symbol']}.BO")
         if live_q and float(live_q.get("price") or 0) > 5:
             tech["cmp"] = round(float(live_q["price"]), 2)
             day_pct = float(live_q.get("pct") or 0.0)
-            # Keep only healthy non-gapped entries (-2.5% to +4.5%: no gap-down trap, no already-spiked chase!)
             if day_pct <= -2.5 or day_pct >= 4.5:
                 return None
-        # Strict A+ High-Conviction Anti-FOMO & Trap Filter (prevents Buy-the-Rumor Sell-the-News)
         if tech["ret_5d"] >= max_ret5d_allowed or tech["rsi14"] >= max_rsi_allowed:
             return None
         fund = fetch_stock_fundamentals(c["symbol"])
@@ -2741,7 +2741,6 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
             bonus += 8.0
         if tech["cmp"] >= tech["ema50"]:
             bonus += 6.0
-        # Light AI Brain edge (capped, non-overfitting): hot themes, proven winning patterns & low-vol penalty
         cand_theme = classify_sector_theme(f"{c['company_name']} {c['reason']}", c["symbol"])
         if cand_theme in hot_bullish_themes:
             bonus += 10.0
@@ -2809,7 +2808,6 @@ def build_daily_top_picks(conn: sqlite3.Connection, lookback_hours: int = 36) ->
 
 
 def build_and_save_daily_fno_pick(conn: sqlite3.Connection) -> dict | None:
-    """Builds & saves 1 fixed ₹10K–₹15K F&O Option Buying pick for today (never overwrites once saved)."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     with DB_LOCK:
         row = conn.execute(
@@ -2904,7 +2902,6 @@ def format_daily_fno_pick_card(p: dict) -> str:
 
 
 def _fetch_option_ltp_and_high(symbol: str, expiry: str, strike: float, opt_type: str) -> tuple[float, float]:
-    """Fetches (ltp, intraday_high) for a specific option contract from NSE."""
     try:
         sym = symbol.strip().upper()
         is_idx = sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
@@ -2933,7 +2930,6 @@ def _fetch_option_ltp_and_high(symbol: str, expiry: str, strike: float, opt_type
 
 
 def refresh_and_format_daily_fno_report(conn: sqlite3.Connection) -> str:
-    """Refreshes today's fixed daily F&O pick with live LTP + Max High for the 4 PM Day-End report."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     with DB_LOCK:
         row = conn.execute(
@@ -2998,7 +2994,6 @@ def log_fno_call(
     is_estimated: bool = False,
     gate_status: str = "LIVE_SENT",
 ) -> None:
-    """Logs EVERY F&O call (Daily, Intraday 1-5, Catalyst 80+, Admin Diagnostic) for 4:10 PM learning."""
     if conn is None or entry_premium <= 0:
         return
     try:
@@ -3032,7 +3027,6 @@ def log_fno_call(
 
 
 def _get_fno_ai_weight_boost(conn: sqlite3.Connection | None, pattern: str, opt_type: str) -> int:
-    """Returns small capped AI confidence adjustment (-8..+8) learned from past EOD F&O results."""
     if conn is None:
         return 0
     try:
@@ -3055,10 +3049,6 @@ def run_daily_fno_learning_engine(
     subs: list[dict] | None = None,
     return_admin: bool = True,
 ) -> str:
-    """Runs daily at 4:10 PM IST:
-    - Public F&O Performance Report (LIVE_SENT calls, Day High, BOOM/T1/T2/SL, Reason, Live Compare) -> ALL subscribers.
-    - Admin-Only F&O AI Learning Report (incl. blocked diagnostics, breakdowns, updated AI weights) -> ADMIN_CHAT_IDS only.
-    """
     target_date = call_date or datetime.now(IST).strftime("%Y-%m-%d")
     with DB_LOCK:
         rows = conn.execute(
@@ -3179,7 +3169,6 @@ def run_daily_fno_learning_engine(
             f"   ₹{entry_p:,.1f} → ₹{ltp:,.1f} (<b>{pnl_pct:+.1f}%</b> | Hi +{max_hi_pct:.1f}% | 1 Lot: <b>₹{pnl_inr:+,.0f}</b>)"
         )
 
-    # Update learned F&O weights in bot_state (light capped -6..+6)
     weights = {}
     try:
         with DB_LOCK:
@@ -3201,7 +3190,6 @@ def run_daily_fno_learning_engine(
     except Exception:
         pass
 
-    # 1) PUBLIC F&O PERFORMANCE REPORT (sent to ALL subscribers!)
     pub_dec = pub_wins + pub_losses
     pub_wr = (pub_wins / pub_dec * 100.0) if pub_dec > 0 else 0.0
     public_report = (
@@ -3214,7 +3202,6 @@ def run_daily_fno_learning_engine(
         + "\n\n⚠️ <i>SEBI Warning: Research performance tracking hai, financial advice nahi. Broker app me exact LTP verify karein.</i>"
     )
 
-    # 2) ADMIN-ONLY F&O AI LEARNING REPORT
     tot_dec = wins + losses
     wr = (wins / tot_dec * 100.0) if tot_dec > 0 else 0.0
     admin_report = (
@@ -3231,14 +3218,11 @@ def run_daily_fno_learning_engine(
     )
 
     if send_admin_summary:
-        # Broadcast PUBLIC performance report to ALL subscribers (only when at least 1 live call occurred)
         if pub_lines and subs:
             broadcast_to_subscribers(conn, subs, public_report)
-        # Send AI LEARNING report to ADMIN ONLY
         for _acid in ADMIN_CHAT_IDS:
             send_telegram_text(_acid, admin_report)
     return admin_report if return_admin else public_report
-
 
 
 THREE_WINDOW_GUIDE = (
@@ -3250,7 +3234,6 @@ THREE_WINDOW_GUIDE = (
 
 
 def send_908am_preopen_radar(conn: sqlite3.Connection, subs: list[dict]) -> None:
-    """Window 1 (9:08 AM IST): Flags overnight 75+ news stocks before bell with Max Gap-Up ceiling."""
     cutoff = int(time.time()) - (20 * 3600)
     with DB_LOCK:
         rows = conn.execute(
@@ -3300,7 +3283,6 @@ def send_908am_preopen_radar(conn: sqlite3.Connection, subs: list[dict]) -> None
 
 
 def send_310pm_btst_picks(conn: sqlite3.Connection, subs: list[dict]) -> None:
-    """Window 3 (3:10 PM IST): 1-2 fresh afternoon (12:00-3:05 PM) news picks ONLY if rally is NOT already exhausted!"""
     now_ts = int(time.time())
     cutoff_3h = now_ts - int(3.5 * 3600)
     cutoff_7d = now_ts - (7 * 86400)
@@ -3332,7 +3314,6 @@ def send_310pm_btst_picks(conn: sqlite3.Connection, subs: list[dict]) -> None:
             continue
         cmp_p = float(live_q["price"])
         day_pct = float(live_q.get("pct") or 0.0)
-        # Strict Anti-Exhaustion Check: skip if stock ALREADY rallied +6%+ today or overbought RSI!
         if day_pct < -1.5 or day_pct > 6.0 or float(tech.get("rsi14") or 50) >= 66.0 or float(tech.get("vol_ratio") or 1.0) < 1.05:
             continue
         tgt, sl = compute_target_sl(cmp_p, tech, "Short-Term")
@@ -3353,7 +3334,7 @@ def send_310pm_btst_picks(conn: sqlite3.Connection, subs: list[dict]) -> None:
             f"🌆 <b>LATE-DAY / BTST SCAN ({today_lbl} • 3:10 PM)</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"ℹ️ Aaj <b>12:00–3:05 PM</b> me koi fresh non-exhausted BTST stock fetch nahi hua (already rallied/risky setups filter out kiye gaye).\n"
-            f"📊 <b>4:00 PM IST:</b> Daily Stock Report • <b>4:10 PM IST:</b> Daily F&O Report!"
+            f"📊 <b>4:00 PM IST:</b> Daily Stock Report • <b>4:10 PM IST:</b> F&O AI Brain Audit (Admin)!"
             + THREE_WINDOW_GUIDE,
         )
         return
@@ -3369,7 +3350,6 @@ def send_310pm_btst_picks(conn: sqlite3.Connection, subs: list[dict]) -> None:
 
 
 def send_daily_top_picks(conn: sqlite3.Connection, chat_id: str, lookback_hours: int = 36) -> None:
-    """Sends ONLY Today's Clean Top Picks — zero monthly/yesterday clutter mixed in."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     today_lbl = datetime.now(IST).strftime("%d %b %Y")
     picks = build_daily_top_picks(conn, lookback_hours=lookback_hours)
@@ -3406,12 +3386,6 @@ def send_daily_top_picks(conn: sqlite3.Connection, chat_id: str, lookback_hours:
 
     if st_list:
         send_telegram_text(chat_id, f"⚡ <b>TODAY'S SHORT-TERM PICKS ({today_lbl})</b>\n━━━━━━━━━━━━━━━━━━\n\n" + _fmt(st_list))
-    try:
-        fno_p = None  # Option Chain tips disabled per user request (replaced by Big F&O News Siren Alert)
-        if fno_p:
-            send_telegram_text(chat_id, format_daily_fno_pick_card(fno_p).strip())
-    except Exception:
-        pass
 
     footer = THREE_WINDOW_GUIDE + "\n\n⚠️ <i>SEBI Warning: Yeh sirf live news & technical/fundamental AI research hai, SEBI-registered advice nahi. Stop-Loss zaroor lagayein.</i>"
     kb = {
@@ -3451,7 +3425,6 @@ def send_performance_hub(chat_id: str) -> None:
 
 
 def send_daily_4pm_report(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
-    """ONLY Today's Picks Performance — shows Entry -> Now %, Day High %, and Status."""
     refresh_open_picks_performance(conn)
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     today_lbl = datetime.now(IST).strftime("%d %b %Y")
@@ -3483,7 +3456,6 @@ def send_daily_4pm_report(conn: sqlite3.Connection, chat_id: str | None = None, 
         f"━━━━━━━━━━━━━━━━━━\n"
         f"Summary: <b>{len(rows)} Picks</b> | 💥 Target Hit: <b>{hits}</b> | 🛑 SL Hit: <b>{sls}</b>\n\n"
         + "\n".join(lines)[:3300]
-        + ""  # Option Chain tip report disabled per user request
         + "\n\n⚠️ <i>Yeh live performance tracking hai, SEBI advice nahi.</i>"
     )
     if chat_id:
@@ -3493,7 +3465,6 @@ def send_daily_4pm_report(conn: sqlite3.Connection, chat_id: str | None = None, 
 
 
 def send_yesterday_picks_report(conn: sqlite3.Connection, chat_id: str) -> None:
-    """ONLY Previous Trading Day's Picks — shows Entry -> Now %, Peak % + Date, Hit Date."""
     refresh_open_picks_performance(conn)
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     with DB_LOCK:
@@ -3532,7 +3503,6 @@ def send_yesterday_picks_report(conn: sqlite3.Connection, chat_id: str) -> None:
 
 
 def send_weekly_report(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
-    """Last 7 Days Report — GROUPED DAY-BY-DAY so you clearly see kab kaunsa stock diya aur kab kitna bada!"""
     refresh_open_picks_performance(conn)
     cutoff = int(time.time()) - (7 * 86400)
     with DB_LOCK:
@@ -3588,7 +3558,6 @@ def send_weekly_report(conn: sqlite3.Connection, chat_id: str | None = None, sub
 
 
 def send_monthly_report(conn: sqlite3.Connection, chat_id: str | None = None, subs: list[dict] | None = None) -> None:
-    """Month-to-Date Clean Timeline Recap — exact Pick Date, Entry -> Exit/Now, Peak Date & Hit Date."""
     refresh_open_picks_performance(conn)
     now_ist = datetime.now(IST)
     month_prefix = now_ist.strftime("%Y-%m")
@@ -3734,7 +3703,6 @@ def send_newspaper_card(conn: sqlite3.Connection, chat_id: str | None = None, su
 
 
 def _build_newspaper_pages(rows: list[tuple], title: str, max_chars: int = 3650) -> list[tuple[str, int, int]]:
-    """Dynamically packs as many COMPLETE news items as fit per Telegram message (no fixed cap, no mid-word/tag cuts)."""
     total_items = len(rows)
     if total_items == 0:
         return []
@@ -3748,7 +3716,6 @@ def _build_newspaper_pages(rows: list[tuple], title: str, max_chars: int = 3650)
         cn_clean = (cname or "").strip()
         sym_clean = (sym or "").strip()
         s_txt = re.sub(r"\s+", " ", (summ or "").strip())
-        # Keep FULL complete summary — never cut mid-sentence!
         dot = "🟢" if sc >= 0 else "🔴"
         ln = f' <a href="{html.escape(lnk, quote=True)}">[Link]</a>' if lnk else ""
         sym_lbl = f"<code>{html.escape(sym_clean)}</code> | " if sym_clean and sym_clean.lower() not in ("not mentioned", "n/a", "none") else ""
@@ -3825,17 +3792,21 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
     msg = (
         f"📊 <b>DeepX Stock News v2.0</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚡ <b>Live 5-Sec Exchange Radar Active</b>\n"
+        f"⚡ <b>Live 5-Sec Exchange Radar + F&O Sniper Active</b>\n"
         f"• <b>Alert Mode:</b> {mode_txt} | <b>Cap:</b> {pref['instant_cap'].upper()}\n"
         f"• <b>Watchlist:</b> {wl_count} stocks | <b>8:30 PM Newspaper:</b> {'ON' if pref['digest_enabled'] else 'OFF'}\n\n"
         f"💬 <b>Seedhe Type Karein:</b>\n"
         f"• Koi bhi stock naam (<i>\"TCS\"</i>, <i>\"Tata Power buy karu?\"</i>, <i>\"TCS vs Infosys\"</i>)\n"
+        f"• Koi bhi IPO check (<i>\"🎯 IPO Radar\"</i> button ya <code>/ipo &lt;naam&gt;</code>)\n"
         f"• Watchlist / Alert (<i>\"HDFC add karo\"</i>, <i>\"Alert TCS 4200\"</i>)"
     )
     kb = {
         "inline_keyboard": [
             [{"text": "🔔 All Alerts ON (75+ Impact & Watchlist)", "callback_data": "pref:mode_default65"}],
-            [{"text": "🎯 F&O Budget Setup (Ask Budget)", "callback_data": "scan:fno_budget_ask"}],
+            [
+                {"text": "🎯 IPO Radar", "callback_data": "menu:ipo_radar"},
+                {"text": "🎯 F&O Budget Setup", "callback_data": "scan:fno_budget_ask"},
+            ],
             [
                 {"text": "🎯 Today's Top Picks", "callback_data": "menu:top_picks"},
                 {"text": "📊 Performance Hub", "callback_data": "menu:perf_hub"},
@@ -3851,7 +3822,6 @@ def send_main_dashboard(conn: sqlite3.Connection, chat_id: str) -> None:
         ]
     }
     send_telegram_text(chat_id, msg, reply_markup=kb)
-
 
 
 # ---------------------------------------------------------------------------
@@ -3895,19 +3865,15 @@ INSTITUTIONAL_KEYWORDS = (
 
 
 def parse_budget_inr(text: str) -> float | None:
-    """Parses budgets in any Indian style: '5k', '50 k', '50000', '50 thousand', '1.5 lakh', '₹20,000'."""
     if not text:
         return None
     low = text.lower().replace(",", "").replace("₹", " ").replace("rs.", " ").replace("rs ", " ").replace("inr", " ")
-    # Priority 1: explicit lakh/lac
     m_lac = re.search(r"(\d+(?:\.\d+)?)\s*(?:lakh|lakhs|lac|lacs)\b", low)
     if m_lac:
         return float(m_lac.group(1)) * 100000.0
-    # Priority 2: explicit k / thousand
     m_k = re.search(r"(\d+(?:\.\d+)?)\s*(?:k|thousand|hazar|hazaar)\b", low)
     if m_k:
         return float(m_k.group(1)) * 1000.0
-    # Priority 3: plain number >= 1000
     m_n = re.search(r"\b(\d{4,8}(?:\.\d+)?)\b", low)
     if m_n:
         return float(m_n.group(1))
@@ -3918,7 +3884,6 @@ _LIVE_LOT_CACHE: dict[str, tuple[int, float]] = {}
 
 
 def fetch_nse_live_lot_size(sym: str) -> int:
-    """Fetches current live F&O lot size from NSE (cached 24h); falls back to FNO_LOT_SIZES."""
     s = sym.strip().upper()
     cached = _LIVE_LOT_CACHE.get(s)
     if cached and (time.time() - cached[1]) < 86400:
@@ -3948,7 +3913,6 @@ def fetch_nse_live_lot_size(sym: str) -> int:
 
 
 def fetch_nse_live_equity_quote(symbol_base: str) -> dict | None:
-    """Fetches true real-time LTP & % change directly from NSE (zero 15-min Yahoo delay)."""
     sym = re.sub(r"\.(NS|BO)$", "", (symbol_base or "").upper().strip())
     if not sym or sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX"):
         return None
@@ -3986,7 +3950,6 @@ def _norm_cdf(x: float) -> float:
 
 
 def _bs_option_price(spot: float, strike: float, days_to_exp: float, iv_pct: float, opt_type: str, r: float = 0.068) -> float:
-    """Standard Black-Scholes fair-value option premium using live India VIX when NSE Option Chain is blocked on cloud IPs."""
     import math
     T = max(1.0 / 365.0, float(days_to_exp) / 365.0)
     sigma = max(0.10, min(1.20, float(iv_pct) / 100.0))
@@ -4042,7 +4005,6 @@ def ai_verify_fno_before_send(
     lot: int,
     is_estimated: bool,
 ) -> dict:
-    """Self-verifying Pre-Send AI Brain: checks live expiry, lot size & freshness via Gemini Google Search."""
     now_ist = datetime.now(IST).strftime("%d-%b-%Y %H:%M:%S IST")
     result = {"approved": not is_estimated, "issue": "", "verified_at": now_ist, "spot_note": ""}
     if is_estimated:
@@ -4091,9 +4053,7 @@ def ai_verify_fno_before_send(
     return result
 
 
-
 def _next_monthly_expiry_str(now_dt: datetime, symbol: str = "NIFTY") -> tuple[str, int]:
-    # Effective Sep 2025: NSE (NIFTY/BANKNIFTY/Stocks) expires Tuesday (1); BSE (SENSEX/BANKEX) expires Thursday (3)
     sym_u = (symbol or "NIFTY").strip().upper()
     target_wd = 3 if sym_u in ("SENSEX", "BANKEX") else 1
     d = now_dt.date() + timedelta(days=4)
@@ -4104,7 +4064,6 @@ def _next_monthly_expiry_str(now_dt: datetime, symbol: str = "NIFTY") -> tuple[s
 
 
 def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budget: float, allow_far_otm: bool = False) -> dict | None:
-    """Clean fallback using REAL live Spot + REAL live India VIX + real Lot Size when NSE Option Chain API returns 403."""
     sym = symbol.strip().upper()
     y_sym = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "MIDCPNIFTY": "^NSEMDCP50", "SENSEX": "^BSESN"}.get(sym, sym)
     q_spot = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(y_sym)
@@ -4114,7 +4073,6 @@ def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budge
     lot = int(fetch_nse_live_lot_size(sym) or FNO_LOT_SIZES.get(sym) or 0)
     if lot <= 0:
         return None
-    # Realistic strike step based on underlying price
     if sym in ("BANKNIFTY", "SENSEX"):
         step = 100.0
     elif sym == "NIFTY":
@@ -4131,7 +4089,6 @@ def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budge
         step = 5.0
     atm = round(spot / step) * step
     expiry_lbl, days_left = _next_monthly_expiry_str(datetime.now(IST), sym)
-    # Slightly higher IV for single stocks vs Index VIX
     iv = float(vix_val or 13.5) * (1.0 if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else 1.75)
     budget_cap = float(max_budget) if max_budget and max_budget > 0 else 15000.0
     ce_cands, pe_cands = [], []
@@ -4162,7 +4119,6 @@ def build_estimated_option_chain_fallback(symbol: str, vix_val: float, max_budge
 def fetch_nse_option_chain(symbol: str = "NIFTY", max_budget: float | None = None, allow_far_otm: bool = False) -> dict | None:
     sym = symbol.strip().upper()
     if sym == "SENSEX":
-        # NSE API does not serve BSE SENSEX option chain; return None cleanly so Yahoo/spot fallback handles it
         return None
     is_idx = sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY")
     url = (
@@ -4264,11 +4220,6 @@ def _compute_dynamic_option_levels(
     tech: dict | None = None,
     impact_score: int = 0,
 ) -> dict:
-    """
-    Calculates dynamic Option SL, T1, T2 & chart-pattern label from real
-    Support/Resistance OI walls, ATR(14), EMA20/50, RSI(14), Volume & moneyness Delta.
-    No hardcoded 25%/50% targets!
-    """
     is_ce = opt_type.upper() == "CE"
     spot = max(1.0, float(spot))
     ltp = max(1.0, float(ltp))
@@ -4279,7 +4230,6 @@ def _compute_dynamic_option_levels(
     vol_r = float((tech or {}).get("vol_ratio") or 1.2)
     is_vcp = bool((tech or {}).get("is_vcp"))
 
-    # Approximate Option Delta from moneyness
     dist_pct = ((strike - spot) / spot) if is_ce else ((spot - strike) / spot)
     if dist_pct <= -0.01:
         delta = 0.62
@@ -4290,7 +4240,6 @@ def _compute_dynamic_option_levels(
     else:
         delta = 0.30
 
-    # Distance to real OI Support/Resistance wall
     if is_ce:
         oi_room = max(atr * 1.1, (res_strike - spot) if res_strike > spot else atr * 2.2)
         spot_risk = min(atr * 0.9, max(spot * 0.005, (spot - sup_strike) * 0.45 if sup_strike < spot else atr * 0.7))
@@ -4298,12 +4247,10 @@ def _compute_dynamic_option_levels(
         oi_room = max(atr * 1.1, (spot - sup_strike) if (sup_strike > 0 and sup_strike < spot) else atr * 2.2)
         spot_risk = min(atr * 0.9, max(spot * 0.005, (res_strike - spot) * 0.45 if res_strike > spot else atr * 0.7))
 
-    # Boost room if strong catalyst (85+) or volume breakout
     cat_mult = 1.35 if abs(impact_score) >= 90 else (1.20 if abs(impact_score) >= 85 else (1.12 if vol_r >= 1.8 else 1.0))
     t1_spot_move = min(oi_room * 0.60, atr * 1.45 * cat_mult)
     t2_spot_move = min(oi_room * 1.00, atr * 2.60 * cat_mult)
 
-    # Translate Spot move into Option premium move via Delta (bounded sensibly)
     sl_move = max(ltp * 0.12, min(ltp * 0.28, spot_risk * delta))
     t1_move = max(ltp * 0.12, min(ltp * 0.58, t1_spot_move * delta))
     t2_move = max(t1_move + ltp * 0.12, min(ltp * 1.25, t2_spot_move * delta))
@@ -4316,7 +4263,6 @@ def _compute_dynamic_option_levels(
     t2_pct = round(((t2_p - ltp) / ltp) * 100.0)
     spot_sl = round(spot - spot_risk if is_ce else spot + spot_risk, 1)
 
-    # Chart / Candle pattern diagnosis
     if is_vcp and vol_r >= 1.4:
         pattern = f"VCP Base Breakout + Vol {vol_r:.1f}x"
     elif is_ce and spot >= ema20 and ema20 >= ema50 and 50 <= rsi <= 68:
@@ -4338,14 +4284,9 @@ def _compute_dynamic_option_levels(
 
 
 def build_catalyst_fno_box(ticker: str, impact_score: int, category: str = "") -> str:
-    """
-    When a Large/Mid Cap F&O company gets an 85+ (or <= -85) instant alert,
-    fetch its live option chain and append a clean CE/PE trade setup box.
-    """
     sym = re.sub(r"[^A-Z0-9&-]", "", (ticker or "").upper())
     if not sym or abs(impact_score) < 80:
         return ""
-    # Default daily 5 catalyst follow-ups strictly target ₹10k-₹15k total per lot
     oc = fetch_nse_option_chain(sym, max_budget=15000.0, allow_far_otm=True)
     if not oc:
         qv = fetch_yahoo_quote_details("^INDIAVIX")
@@ -4398,7 +4339,6 @@ def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> 
     tech = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
     oc = fetch_nse_option_chain(sym, max_budget=budget_inr)
     if not oc:
-        # Automatic fallback when NSE Option Chain API returns 403 on cloud hosting IP
         oc = build_estimated_option_chain_fallback(sym, vix_val, budget_inr)
     if not oc:
         return None
@@ -4412,7 +4352,6 @@ def _evaluate_fno_budget_symbol(sym: str, vix_val: float, budget_inr: float) -> 
     ema20 = float(tech["ema20"]) if tech else spot
     vol_r = float(tech["vol_ratio"]) if tech else 1.25
 
-    # Pro Confidence Score (0-100): blends OI, Writing Delta, EMA20, Momentum & S/R Room (no brittle 5-way AND trap)
     bull_pts = 0.0
     bull_tags = []
     if pcr >= 1.02:
@@ -4487,7 +4426,6 @@ def build_fno_budget_setup(budget_inr: float, conn: sqlite3.Connection | None = 
     sym_req = symbol.strip().upper()
 
     candidates_to_scan = [sym_req] if sym_req != "AUTO" else list(FNO_SCAN_UNIVERSE)
-    # Prioritize F&O companies with strong recent news catalysts
     if sym_req == "AUTO" and conn is not None:
         try:
             with DB_LOCK:
@@ -4568,7 +4506,6 @@ def send_fno_budget_prompt(conn: sqlite3.Connection, chat_id: str) -> None:
 
 
 def _score_bulk_deal(deal: dict) -> tuple[int, float, str]:
-    """Returns (impact_score, value_cr, deal_time_str)."""
     qty_raw = str(deal.get("qty") or deal.get("quantity") or "0").replace(",", "")
     prc_raw = str(deal.get("watp") or deal.get("tradePrice") or "0").replace(",", "")
     try:
@@ -4644,30 +4581,20 @@ def fetch_nse_bulk_deals_text() -> str:
 
 
 def _is_deal_today_ist(dt_str: str, today_dt: datetime | None = None) -> bool:
-    """Returns True ONLY if the NSE bulk/block deal date matches today (IST)."""
     ref = today_dt or datetime.now(IST)
     s = (dt_str or "").strip()
     if not s:
         return False
-    # Handle common NSE formats like '17-Dec-2026', '17-DEC-2026', '17/12/2026', '2026-12-17'
     for fmt in ("%d-%b-%Y", "%d %b %Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
         try:
             d = datetime.strptime(s[:11].strip(), fmt)
             return (d.year, d.month, d.day) == (ref.year, ref.month, ref.day)
         except Exception:
             pass
-    # Fallback: check if formatted date substring appears
     return ref.strftime("%d-%b-%Y").lower() in s.lower() or ref.strftime("%d %b").lower() in s.lower()
 
 
 def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[dict], today_override: datetime | None = None) -> int:
-    """
-    Zero-spam institutional Bulk/Block deal engine:
-    1. Strict Today-only date filter (never alerts yesterday's NSE cache).
-    2. HFT/Jobbing auto-blocker (drops same-party BUY+SELL intraday flips).
-    3. 1 Stock = 1 Grouped Summary Card (merges multiple funds/promoters cleanly).
-    4. First-run silent seed + ₹50 Cr+ (or ₹25 Cr+ top institution) threshold.
-    """
     if not subs:
         return 0
     deals = fetch_nse_bulk_deals_raw()
@@ -4678,7 +4605,6 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
     today_str = now_ist.strftime("%Y-%m-%d")
     now_ts = int(time.time())
 
-    # Step 1: Parse & keep only TODAY's deals
     party_totals: dict[tuple[str, str], dict] = {}
     today_deals: list[dict] = []
     for d in deals:
@@ -4710,13 +4636,11 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
     if not today_deals:
         return 0
 
-    # Step 2: Filter out HFT/Jobbing intraday flips (same party both BUY & SELL, net diff < 25%)
     hft_parties = {
         pk for pk, pt in party_totals.items()
         if pt["buy"] > 0 and pt["sell"] > 0 and (abs(pt["buy"] - pt["sell"]) / max(pt["buy"], pt["sell"])) < 0.25
     }
 
-    # Step 3: Filter unseen deals & group by stock
     grouped: dict[str, dict] = {}
     new_keys: list[tuple] = []
     for rec in today_deals:
@@ -4746,7 +4670,6 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
     if not new_keys:
         return 0
 
-    # Mark all new deal keys seen atomically so none repeat
     with DB_LOCK:
         for row in new_keys:
             conn.execute(
@@ -4755,7 +4678,6 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
             )
         conn.commit()
 
-    # Step 4: First-run silent seed for today (avoids restart flood)
     seed_key = f"bulk_deals_seeded:{today_str}"
     if get_state(conn, seed_key, "0") != "1":
         set_state(conn, seed_key, "1")
@@ -4772,7 +4694,6 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
         if not qualifies:
             continue
 
-        # Build concise 1-card summary per stock
         buy_parties = ", ".join(dict.fromkeys(r["client"].title()[:28] for r in sorted(g["buys"], key=lambda x: x["val_cr"], reverse=True)[:3]))
         sell_parties = ", ".join(dict.fromkeys(r["client"].title()[:28] for r in sorted(g["sells"], key=lambda x: x["val_cr"], reverse=True)[:3]))
 
@@ -4801,6 +4722,7 @@ def check_and_alert_high_impact_bulk_deals(conn: sqlite3.Connection, subs: list[
         if broadcast_to_subscribers(conn, eligible, "\n".join(lines)) > 0:
             sent += 1
     return sent
+
 
 def send_scanners_menu(chat_id: str) -> None:
     msg = (
@@ -4967,7 +4889,6 @@ def send_deep_stock_report(client: genai.Client | None, chat_id: str, query_text
     candidate = _extract_stock_candidate(query_text) or query_text
     resolved = resolve_indian_stock_via_yahoo(candidate)
     if not resolved:
-        # General Indian market Q&A OR Unlisted/AMC/Pre-IPO company briefing
         ai_txt = ""
         if client and time.time() >= _GEMINI_COOLDOWN_UNTIL:
             prompt = (
@@ -5085,12 +5006,124 @@ def check_custom_price_alerts(conn: sqlite3.Connection) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Modular Add-On Helpers (F&O Sniper v4 + IPO Radar v2.0)
+# ---------------------------------------------------------------------------
+
+def _addon_send_html(chat_id: int | str, md_text: str, reply_markup: dict | None = None) -> int | None:
+    return send_telegram_text_get_id(str(chat_id), _md_to_tg_html(md_text), reply_markup=reply_markup)
+
+
+def _addon_edit_html(chat_id: int | str, message_id: int, md_text: str, reply_markup: dict | None = None) -> None:
+    edit_telegram_text(str(chat_id), message_id, _md_to_tg_html(md_text), reply_markup=reply_markup)
+
+
+def init_fno_ipo_addons(conn: sqlite3.Connection) -> None:
+    global _FNO_SNIPER, _IPO_ANALYZER
+
+    def _broadcast_addon(md_text: str, reply_markup: dict | None = None) -> None:
+        subs = get_all_subscriber_prefs(conn)
+        if subs:
+            broadcast_to_subscribers(conn, subs, _md_to_tg_html(md_text), reply_markup=reply_markup)
+
+    def _admin_addon(md_text: str) -> None:
+        send_admin_only_text(_md_to_tg_html(md_text))
+
+    if FnOSniper is not None:
+        try:
+            _FNO_SNIPER = FnOSniper(
+                nse_session=_NSE_SESSION,
+                broadcast_fn=lambda msg: _broadcast_addon(msg),
+                admin_notify_fn=_admin_addon,
+            )
+            logger.info("F&O Sniper V4 add-on initialized successfully.")
+        except Exception as exc:
+            logger.warning("F&O Sniper V4 init failed: %s", exc)
+
+    if IPOAnalyzer is not None:
+        try:
+            _IPO_ANALYZER = IPOAnalyzer(
+                gemini_api_key=GEMINI_API_KEY,
+                broadcast_fn=_broadcast_addon,
+                admin_notify_fn=_admin_addon,
+            )
+            logger.info("IPO Radar v2.0 add-on initialized successfully.")
+        except Exception as exc:
+            logger.warning("IPO Radar v2.0 init failed: %s", exc)
+
+
+def start_fno_ipo_scheduler(conn: sqlite3.Connection) -> None:
+    """Lightweight daemon scheduler for F&O Sniper V4 + IPO 2:30 PM 70+ Auto-Broadcast."""
+    if _FNO_SNIPER is None and _IPO_ANALYZER is None:
+        return
+
+    def _loop() -> None:
+        ran_flags = {"pre": "", "ipo230": "", "brain410": ""}
+        last_scan_ts = 0.0
+        last_monitor_ts = 0.0
+
+        while True:
+            try:
+                now_ist = datetime.now(IST)
+                today_str = now_ist.strftime("%Y-%m-%d")
+                hhmm = (now_ist.hour, now_ist.minute)
+
+                if is_market_open_day(now_ist):
+                    # 09:05 AM IST — F&O Stage-1 Pre-Market Funnel
+                    if _FNO_SNIPER and hhmm == (9, 5) and ran_flags["pre"] != today_str:
+                        ran_flags["pre"] = today_str
+                        _FNO_SNIPER.run_premarket_stage1()
+
+                    # 09:30–15:00 IST — Intraday 4-Engine Scan (every 75s)
+                    if _FNO_SNIPER and (9, 30) <= hhmm < (15, 0) and (time.time() - last_scan_ts) >= 75:
+                        last_scan_ts = time.time()
+                        _FNO_SNIPER.run_intraday_scan()
+
+                    # 09:20–15:10 IST — Live Trailing SL & Exit Monitor (every 25s when trades open)
+                    if _FNO_SNIPER and (9, 20) <= hhmm <= (15, 10) and (time.time() - last_monitor_ts) >= 25:
+                        last_monitor_ts = time.time()
+                        _FNO_SNIPER.monitor_active_trades()
+
+                    # 14:30 PM IST — Day-3 Closing IPO >= 70/100 Auto-Broadcast
+                    if _IPO_ANALYZER and hhmm == (14, 30) and ran_flags["ipo230"] != today_str:
+                        ran_flags["ipo230"] = today_str
+                        _IPO_ANALYZER.run_230pm_day3_autobroadcast()
+
+                    # 16:10 PM IST — Admin-Only F&O AI Brain (5 min after 4:05 PM Stock Brain)
+                    if _FNO_SNIPER and hhmm == (16, 10) and ran_flags["brain410"] != today_str:
+                        ran_flags["brain410"] = today_str
+                        _FNO_SNIPER.run_410pm_admin_brain()
+            except Exception as exc:
+                logger.warning("[FNO/IPO Scheduler] Error: %s", exc)
+            time.sleep(5)
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
 # Natural Language Chat Processor & Telegram Polling
 # ---------------------------------------------------------------------------
 
 def process_natural_message(client: genai.Client | None, conn: sqlite3.Connection, chat_id: str, text: str) -> None:
     txt = (text or "").strip()
     low = txt.lower()
+
+    # -1. IPO Radar: User just clicked "🎯 IPO Radar" and typed an IPO name (OR directly asked about an IPO)
+    if _IPO_ANALYZER is not None:
+        try:
+            uid_int = int(chat_id)
+        except ValueError:
+            uid_int = 0
+        if uid_int and _IPO_ANALYZER.is_user_awaiting_ipo_name(uid_int):
+            _IPO_ANALYZER.clear_awaiting_ipo_name(uid_int)
+            if not any(k in low for k in ("cancel", "stop", "exit")):
+                _IPO_ANALYZER.handle_user_ipo_request(uid_int, txt, _addon_send_html, _addon_edit_html)
+                return
+        elif re.search(r"\bipo\b", low) and len(txt.split()) <= 8:
+            ipo_q = re.sub(r"\b(ipo|ka|ke|ki|review|analysis|apply|karu|karun|kaisa|hai|gmp|listing|target|price|batao|bata)\b", " ", txt, flags=re.I)
+            ipo_q = re.sub(r"\s+", " ", ipo_q).strip()
+            if len(ipo_q) >= 2 and uid_int:
+                _IPO_ANALYZER.handle_user_ipo_request(uid_int, ipo_q, _addon_send_html, _addon_edit_html)
+                return
 
     # 0. Budget-based F&O Setup (after tapping button OR asking in natural language)
     awaiting_b = get_state(conn, f"awaiting_fno_budget:{chat_id}", "0") == "1"
@@ -5107,7 +5140,7 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
             return
         set_state(conn, f"awaiting_fno_budget:{chat_id}", "0")
 
-    # 1. Custom Natural-Language Alert Threshold ("muje sirf 85+ impact vala news bhejna", "score 80+ set karo")
+    # 1. Custom Natural-Language Alert Threshold
     m_sc = re.search(r"(?:sirf|only|score|impact|threshold|above|over)?\s*(\d{2,3})\s*\+?(?:\s*(?:impact|score|news|alert|alerts|vala|wala|se upar))?", low)
     if m_sc and any(k in low for k in ("impact", "score", "news", "alert", "bhejna", "bhejo", "send", "set")):
         val = max(25, min(95, int(m_sc.group(1))))
@@ -5163,7 +5196,7 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
         send_telegram_text(chat_id, "✅ <b>Only Top Picks Mode ON!</b> Ab aapko sirf subah 9:35 AM Top Picks aur 4:00 PM Report milegi (instant alerts paused). Wapas normal karne ke liye /menu se All Alerts ON dabayein.")
         return
 
-    # 6. Watchlist Add / Remove (supports single OR multi-stock separated by , ; or newline)
+    # 6. Watchlist Add / Remove
     if any(k in low for k in ("watchlist me add", "add karo", "add to watchlist", "watchlist add")):
         cleaned_all = re.sub(r"\b(ko|watchlist|me|mein|add|karo|kar|do|to|my|please)\b", "", txt, flags=re.I).strip()
         raw_parts = [p.strip() for p in re.split(r"[,;\n]+", cleaned_all) if p.strip()]
@@ -5214,6 +5247,7 @@ def process_natural_message(client: genai.Client | None, conn: sqlite3.Connectio
 def register_bot_commands() -> None:
     cmds = [
         {"command": "menu", "description": "Main Menu (Clean Dashboard)"},
+        {"command": "ipo", "description": "IPO Radar (v2.0 Forensic Scan)"},
         {"command": "picks", "description": "Today's Top Picks"},
         {"command": "perf", "description": "Performance Hub (Daily/Weekly/Monthly)"},
         {"command": "news", "description": "Market Newspaper (24h)"},
@@ -5254,12 +5288,21 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
             cb_id = cb.get("id", "")
             data = cb.get("data", "")
             chat_id = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+            cb_msg_id = cb.get("message", {}).get("message_id")
             answer_callback_query(cb_id)
             if not chat_id or is_blocked_user(conn, chat_id):
                 continue
 
             if data == "menu:home":
                 send_main_dashboard(conn, chat_id)
+            elif data == "menu:ipo_radar":
+                if _IPO_ANALYZER is not None:
+                    txt_ipo, kb_ipo = _IPO_ANALYZER.build_ipo_radar_menu(int(chat_id))
+                    send_telegram_text(chat_id, _md_to_tg_html(txt_ipo), reply_markup=kb_ipo or None)
+                else:
+                    send_telegram_text(chat_id, "⚠️ IPO Radar module load nahi hua hai (check ipo_analyzer.py).")
+            elif _IPO_ANALYZER is not None and data.startswith("ipo_"):
+                _IPO_ANALYZER.handle_callback(data, int(chat_id), int(cb_msg_id or 0), _addon_send_html, _addon_edit_html)
             elif data == "menu:top_picks":
                 send_daily_top_picks(conn, chat_id)
             elif data == "menu:perf_hub":
@@ -5302,7 +5345,6 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
                     n_page = int(parts_n[2]) if len(parts_n) >= 3 else 1
                 except ValueError:
                     n_page = 1
-                cb_msg_id = cb.get("message", {}).get("message_id")
                 send_filtered_newspaper(conn, chat_id, n_mode, page=n_page, message_id=cb_msg_id if len(parts_n) >= 3 else None)
             elif data.startswith("scan:"):
                 run_scanner_action(conn, chat_id, data.split(":", 1)[1])
@@ -5344,6 +5386,16 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
 
         if text.startswith(("/start", "/menu")):
             send_main_dashboard(conn, chat_id)
+        elif text.startswith("/ipo"):
+            if _IPO_ANALYZER is None:
+                send_telegram_text(chat_id, "⚠️ IPO Radar module load nahi hua hai (check ipo_analyzer.py).")
+            else:
+                arg_ipo = text[4:].strip()
+                if arg_ipo:
+                    _IPO_ANALYZER.handle_user_ipo_request(int(chat_id), arg_ipo, _addon_send_html, _addon_edit_html)
+                else:
+                    txt_ipo, kb_ipo = _IPO_ANALYZER.build_ipo_radar_menu(int(chat_id))
+                    send_telegram_text(chat_id, _md_to_tg_html(txt_ipo), reply_markup=kb_ipo or None)
         elif text.startswith("/picks"):
             send_daily_top_picks(conn, chat_id)
         elif text.startswith("/perf"):
@@ -5367,7 +5419,8 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
                 send_telegram_text(chat_id, "Usage: <code>/purgepick UNIMECH</code>")
         elif text.startswith("/sectors"):
             send_telegram_text(chat_id, "📡 14 Sectors scan ho rahe hain (~5 sec)...")
-            threading.Thread(target=run_sector_wave_radar_scan, args=(client, conn, subs, chat_id), daemon=True).start()
+            subs_now = get_all_subscriber_prefs(conn)
+            threading.Thread(target=run_sector_wave_radar_scan, args=(client, conn, subs_now, chat_id), daemon=True).start()
         elif text.startswith("/fnoreport"):
             send_telegram_text(chat_id, run_daily_fno_learning_engine(conn, send_admin_summary=False, return_admin=(chat_id in ADMIN_CHAT_IDS)))
         elif text.startswith("/fno"):
@@ -5385,10 +5438,6 @@ def sync_telegram_updates(client: genai.Client | None, conn: sqlite3.Connection)
         else:
             process_natural_message(client, conn, chat_id, text)
 
-
-# ---------------------------------------------------------------------------
-# Scheduled Briefings & Dual-Speed News Cycles
-# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # 14-Sector Wave Spike Radar + Auto News Research & Target Engine (Zero Spam)
@@ -5479,7 +5528,6 @@ def _match_sector_local_news(
     direction: str,
     cfg: dict,
 ) -> list[str]:
-    """Matches ONLY fresh (last 8h, strong |score| >= 60) direction-aligned local news for the sector."""
     stock_syms = {s.lower() for s in cfg.get("stocks", [])}
     policy_kws = [
         k.strip().lower()
@@ -5519,7 +5567,6 @@ def _research_sector_wave_with_ai(
     direction: str,
     quotes: list[dict],
 ) -> dict:
-    """Strictly requires REAL TODAY news catalyst + live stock move. Never returns fake generic reasons."""
     cfg = SECTOR_RADAR_BASKETS[sector_name]
     local_hits = _match_sector_local_news(conn, sector_name, direction, cfg)
     has_local = bool(local_hits)
@@ -5598,7 +5645,6 @@ def format_sector_wave_card(sector_name: str, direction: str, quotes: list[dict]
     hdr_icon = "🟢" if is_bull else "🔴"
     sc = int(ai_info.get("impact_score") or (70 if is_bull else -70))
     lo_pct, hi_pct = _expected_move_pct_band(abs(sc))
-    # Only include stocks actually moving WITH the wave direction (never show +target on a -4% stock!)
     aligned_quotes = [q for q in quotes if (q["pct"] >= 0.5 if is_bull else q["pct"] <= -0.5)]
     if not aligned_quotes:
         aligned_quotes = quotes[:2]
@@ -5642,11 +5688,6 @@ def run_sector_wave_radar_scan(
     subs: list[dict],
     force_report_chat_id: str | None = None,
 ) -> list[str]:
-    """Scans all 14 sectors every 5 min. Sends alert ONLY when BOTH are true:
-    1. Live stock hil-chal (>=2 stocks >= ±2.5% + leader >= ±3.5%, OR sudden 5-min jump >= ±1.5% on 2+ stocks)
-    2. REAL TODAY verified news catalyst (fresh 8h local match |score|>=60 OR Gemini Search verified |score|>=65).
-    Zero price-only spam. Max 1 card per 30 min, max 3/day.
-    """
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     sent_k = f"sector_wave_sent:{today_str}"
     global_ts_k = f"sector_wave_global_last_ts:{today_str}"
@@ -5714,14 +5755,11 @@ def run_sector_wave_radar_scan(
             "has_local": bool(local_hits),
         })
 
-    # Prioritize sectors that already have fresh local news, then strongest live move
     candidates.sort(key=lambda x: (1 if x["has_local"] else 0, abs(x["avg_pct"])), reverse=True)
 
-    # Check up to top 2 candidates for REAL TODAY news catalyst; suppress everything without verified news!
     for cand in candidates[:2]:
         ai_info = _research_sector_wave_with_ai(client, conn, cand["sec_name"], cand["direction"], cand["quotes"])
         if not ai_info.get("has_verified_catalyst") or not ai_info.get("summary_hinglish"):
-            # NO verified TODAY news -> SKIP silently! (Zero blind price-only spam!)
             continue
         card = format_sector_wave_card(cand["sec_name"], cand["direction"], cand["quotes"], ai_info)
         triggered_cards.append(card)
@@ -5733,7 +5771,7 @@ def run_sector_wave_radar_scan(
                 set_state(conn, daily_cnt_k, str(daily_cnt + 1))
         if subs and not force_report_chat_id:
             broadcast_to_subscribers(conn, subs, card)
-        break  # Strictly max 1 card per scan cycle
+        break
 
     if force_report_chat_id:
         sector_snapshots.sort(key=lambda x: abs(x[0]), reverse=True)
@@ -5752,9 +5790,6 @@ def run_sector_wave_radar_scan(
 # ---------------------------------------------------------------------------
 
 def build_fno_siren_alert(sym_raw: str, impact_score: int, category: str, summary_hinglish: str = "", spot_price: float = 0.0) -> str | None:
-    """Fires ONLY for F&O-enabled stocks (Large/Mid/Small Cap) with abs(impact_score) >= 75.
-    Zero fake Option Chain premiums — shows live Spot, CE/PE direction, expected stock move % & 1-tap Groww/NSE link.
-    """
     sym = re.sub(r"\.(NS|BO)$", "", (sym_raw or "").upper().strip())
     if not sym or sym not in FNO_LOT_SIZES:
         return None
@@ -5795,7 +5830,6 @@ def build_fno_siren_alert(sym_raw: str, impact_score: int, category: str, summar
 
 
 def run_high_conviction_index_radar(client: genai.Client | None, conn: sqlite3.Connection, subs: list[dict]) -> list[str]:
-    """Fires HIGH-PRIORITY Index Alert (SENSEX / NIFTY / BANKNIFTY) ONLY when probability >= 80%."""
     if not subs:
         return []
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
@@ -5811,7 +5845,6 @@ def run_high_conviction_index_radar(client: genai.Client | None, conn: sqlite3.C
     nq_pct = float(q_nq.get("pct") or 0.0)
     vix_val = float(q_vix.get("price") or 14.0)
 
-    # Check recent high-impact banking / macro news in digest_queue (last 16h)
     bank_bull_hits, macro_bull_hits = 0, 0
     try:
         cut = int(time.time()) - (16 * 3600)
@@ -5845,34 +5878,29 @@ def run_high_conviction_index_radar(client: genai.Client | None, conn: sqlite3.C
 
         prob = 40
         reasons: list[str] = []
-        # 1) Strong US global cues
         if sp_pct >= 0.9 or nq_pct >= 1.1:
             prob += 20
             reasons.append(f"US markets strong (S&P {sp_pct:+.2f}%, Nasdaq {nq_pct:+.2f}%)")
         elif sp_pct >= 0.45 and nq_pct >= 0.5:
             prob += 10
             reasons.append(f"Global cues positive (S&P {sp_pct:+.2f}%)")
-        # 2) Oversold bottom zone bounce
         if rsi <= 36.0:
             prob += 24
             reasons.append(f"Index oversold bottom zone (RSI {rsi:.1f})")
         elif rsi <= 42.0:
             prob += 12
             reasons.append(f"Near support / pullback zone (RSI {rsi:.1f})")
-        # 3) Calm India VIX
         if vix_val <= 14.5:
             prob += 8
             reasons.append(f"India VIX calm ({vix_val:.1f})")
         elif vix_val >= 20.0:
             prob -= 10
-        # 4) Positive banking/macro news
         if name == "BANKNIFTY" and bank_bull_hits >= 2:
             prob += 18
             reasons.append(f"{bank_bull_hits} strong banking/RBI positive headlines")
         elif macro_bull_hits >= 2:
             prob += 12
             reasons.append(f"{macro_bull_hits} strong macro/policy positive headlines")
-        # 5) Already spiked? Don't chase!
         if day_pct >= 1.4:
             prob -= 15
 
@@ -5897,11 +5925,10 @@ def run_high_conviction_index_radar(client: genai.Client | None, conn: sqlite3.C
 
 
 def auto_prune_old_db_rows(conn: sqlite3.Connection) -> None:
-    """Deletes >14-day old seen_items/digest_queue rows daily to keep storage & RAM super light forever."""
     try:
         cut_14d = int(time.time()) - (14 * 86400)
         with DB_LOCK:
-            conn.execute("DELETE FROM seen_items WHERE seen_at < ?", (cut_14d,))
+            conn.execute("DELETE FROM seen_items WHERE created_at < ?", (cut_14d,))
             conn.execute("DELETE FROM digest_queue WHERE created_at < ?", (cut_14d,))
             conn.commit()
         _trim_ram()
@@ -5931,7 +5958,6 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
     today_str = now_ist.strftime("%Y-%m-%d")
     hhmm = now_ist.hour * 100 + now_ist.minute
 
-    # 1. 8:25-8:45 AM IST Pre-Market Outlook (Market Open Days only)
     if 825 <= hhmm <= 845 and is_market_open_day(now_ist) and get_state(conn, "last_premarket_date") != today_str:
         q_lines = []
         for lbl, sym in GLOBAL_TICKERS:
@@ -5944,12 +5970,10 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         broadcast_to_subscribers(conn, [s for s in subs if not s.get("only_top_picks")], f"🌅 <b>PRE-MARKET OUTLOOK ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n{q_txt}{ob}")
         set_state(conn, "last_premarket_date", today_str)
 
-    # 1b. Window 1 — 9:08 AM IST Pre-Open Radar (Overnight 75+ news watchlist before opening bell)
     if 906 <= hhmm <= 914 and is_market_open_day(now_ist) and get_state(conn, "last_908am_radar_date") != today_str:
         send_908am_preopen_radar(conn, subs)
         set_state(conn, "last_908am_radar_date", today_str)
 
-    # 2. 9:35 AM IST Auto Top Picks + Fixed Daily F&O Pick (15-min ORB settled + live NSE prices!) OR Holiday/Weekend Market Fact
     if 935 <= hhmm <= 947 and get_state(conn, "last_850am_picks_date") != today_str:
         if is_market_open_day(now_ist):
             lb = 60 if now_ist.weekday() == 0 else 36
@@ -5965,132 +5989,9 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
             )
         set_state(conn, "last_850am_picks_date", today_str)
 
-    # 2a. Live Market Retry for Fixed Daily F&O Pick (9:45 - 10:15 AM IST) if 9:35 AM scan had no live option chain
-    if 945 <= hhmm <= 1015 and is_market_open_day(now_ist) and get_state(conn, "last_daily_fno_retry_date") != today_str:
-        with DB_LOCK:
-            has_fno_today = conn.execute("SELECT 1 FROM daily_fno_picks WHERE pick_date = ?", (today_str,)).fetchone()
-        if not has_fno_today:
-            last_fno_try = int(get_state(conn, "last_daily_fno_try_ts", "0") or "0")
-            if int(time.time()) - last_fno_try >= 300:
-                set_state(conn, "last_daily_fno_try_ts", str(int(time.time())))
-                try:
-                    fno_retry = None  # Disabled (using Big F&O News Siren Alert instead)
-                    if fno_retry:
-                        broadcast_to_subscribers(conn, subs, format_daily_fno_pick_card(fno_retry).strip())
-                        set_state(conn, "last_daily_fno_retry_date", today_str)
-                    elif hhmm >= 942:
-                        set_state(conn, "last_daily_fno_retry_date", today_str)
-                        send_admin_only_text("⚠️ <b>Daily F&O Pick Alert:</b> Aaj 9:42 AM tak NSE Option Chain se koi valid ₹10K–₹15K setup nahi mila (cloud IP 403 ya no qualifying contract).")
-                except Exception as exc:
-                    logger.warning("Daily F&O retry error: %s", exc)
-        else:
-            set_state(conn, "last_daily_fno_retry_date", today_str)
-
-    # 2a-2. Intraday F&O Opportunity Desk (9:30 AM - 2:55 PM IST): scans liquid F&O universe every ~45 min so up to 5 real ₹10K-₹15K setups fire/day
-    if 930 <= hhmm <= 1455 and is_market_open_day(now_ist):
-        fno_count_k = f"fno_cat_count:{today_str}"
-        fno_last_scan_k = f"fno_desk_last_ts:{today_str}"
-        fno_used = int(get_state(conn, fno_count_k, "0") or "0")
-        fno_last_ts = int(get_state(conn, fno_last_scan_k, "0") or "0")
-        if False and fno_used < 5 and (int(time.time()) - fno_last_ts >= 2700):  # Disabled per user request
-            set_state(conn, fno_last_scan_k, str(int(time.time())))
-            def _run_intraday_fno_desk(_subs=list(subs), _today=today_str, _ck=fno_count_k):
-                try:
-                    sent_k = f"fno_sent_syms:{_today}"
-                    already_sent = {x.strip().upper() for x in (get_state(conn, sent_k, "") or "").split(",") if x.strip()}
-                    q_vix = fetch_yahoo_quote_details("^INDIAVIX")
-                    vix_val = float(q_vix["price"]) if q_vix else 13.5
-                    pool = [s for s in FNO_SCAN_UNIVERSE if s.upper() not in already_sent and s.upper() != "SENSEX"]
-                    with ThreadPoolExecutor(max_workers=5) as ex:
-                        res_list = list(ex.map(lambda s: _evaluate_fno_budget_symbol(s, vix_val, 15000.0), pool[:24]))
-                    valid = [r for r in res_list if r]
-                    if not valid:
-                        warn_k = f"fno_desk_warned:{_today}"
-                        if get_state(conn, warn_k, "0") != "1" and datetime.now(IST).hour >= 11:
-                            set_state(conn, warn_k, "1")
-                            send_admin_only_text("⚠️ <b>F&O Desk Diagnostic:</b> Abhi tak live NSE Option Chain se koi qualifying ₹10K–₹15K setup nahi mila (check /fno 15000 — agar error aaye to NSE cloud IP block hai).")
-                        return
-                    valid.sort(key=lambda x: x["score"], reverse=True)
-                    best = valid[0]
-                    oc = best["oc"]
-                    pick = best["pick"]
-                    sym = best["symbol"]
-                    opt_type = "CE" if best["signal"] == "BUY_CE" else "PE"
-                    ltp = float(pick["ltp"])
-                    lot = int(oc["lot"])
-                    lot_cost = float(pick["cost"])
-                    tech_i = compute_technical_profile(sym) if sym not in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX") else None
-                    lvls_i = _compute_dynamic_option_levels(float(best["spot"]), float(pick["strike"]), opt_type, ltp, float(oc["sup_strike"]), float(oc["res_strike"]), tech=tech_i)
-                    with DB_LOCK:
-                        u_now = int(get_state(conn, _ck, "0") or "0")
-                        if u_now >= 5:
-                            return
-                        set_state(conn, _ck, str(u_now + 1))
-                        already_sent.add(sym.upper())
-                        set_state(conn, sent_k, ",".join(sorted(already_sent)))
-                    icon = "🟢" if opt_type == "CE" else "🔴"
-                    is_est_i = bool(oc.get("is_estimated"))
-                    src_lbl_i = "Est. BS" if is_est_i else "Live"
-                    pcr_lbl_i = "N/A (Est. Mode)" if is_est_i else str(oc["pcr"])
-                    est_note_i = "📡 <i>Mode: Chart + Live VIX Est. Premium (NSE 403 fallback — broker app me exact LTP verify karein!)</i>\n" if is_est_i else ""
-                    # Freshness + AI Fact-Check Brain BEFORE broadcasting to subscribers
-                    y_sym_chk = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK", "FINNIFTY": "NIFTY_FIN_SERVICE.NS", "MIDCPNIFTY": "^NSEMDCP50", "SENSEX": "^BSESN"}.get(sym, sym)
-                    q_now_i = fetch_nse_live_equity_quote(sym) or fetch_yahoo_quote_details(y_sym_chk)
-                    spot_live_i = float((q_now_i or {}).get("price") or best["spot"])
-                    ver_i = ai_verify_fno_before_send(
-                        client, conn, sym, oc["expiry"], float(pick["strike"]), opt_type,
-                        spot_live_i, ltp, lot, is_est_i,
-                    )
-                    cmp_link_i = _fno_live_compare_link(sym, oc["expiry"], float(pick["strike"]), opt_type)
-                    if not ver_i["approved"]:
-                        # Protect public subscribers from unverified/estimated alerts — send ADMIN diagnostic only
-                        admin_msg = (
-                            f"🛡️ <b>AI GATE BLOCKED (Admin Only — Subscribers Ko Nahi Bheja)</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━\n"
-                            f"{icon} <b>{sym} {pick['strike']:,.0f} {opt_type}</b> (Exp {oc['expiry']})\n"
-                            f"📍 <b>Spot:</b> ₹{spot_live_i:,.1f} | <b>{src_lbl_i}:</b> ₹{ltp:,.1f} | <b>Lot ({lot}):</b> ₹{lot_cost:,.0f}\n"
-                            f"❌ <b>Reason:</b> {html.escape(ver_i['issue'] or 'Unverified live data')}\n"
-                            f"🕒 <b>Checked:</b> {ver_i['verified_at']}\n"
-                            f"{cmp_link_i}"
-                        )
-                        log_fno_call(
-                            conn, "INTRADAY", sym, float(pick["strike"]), opt_type, oc["expiry"], int(lot),
-                            spot_live_i, ltp, lvls_i["sl_p"], lvls_i["t1_p"], lvls_i["t2_p"],
-                            pattern=lvls_i["pattern"], reason=best["reason"],
-                            is_estimated=is_est_i, gate_status="ADMIN_DIAGNOSTIC",
-                        )
-                        for _acid in ADMIN_CHAT_IDS:
-                            send_telegram_text(_acid, admin_msg)
-                        return
-                    msg = (
-                        f"🎯 <b>INTRADAY F&O SETUP ({u_now + 1}/5 Today • Exp {oc['expiry']})</b>\n"
-                        f"━━━━━━━━━━━━━━━━━━\n"
-                        f"{icon} <b>BUY {sym} {pick['strike']:,.0f} {opt_type}</b> | <b>Spot:</b> ₹{spot_live_i:,.1f} | <b>PCR:</b> {pcr_lbl_i}\n"
-                        f"💰 <b>Premium:</b> ₹{ltp:,.1f} | <b>1 Lot ({lot} Qty • Verified Live):</b> ₹{lot_cost:,.0f} (₹10K–₹15K ✅)\n"
-                        f"🛑 <b>Strict Option SL:</b> ₹{lvls_i['sl_p']:,.1f} ({lvls_i['sl_pct']}%) • <b>Spot SL:</b> ₹{lvls_i['spot_sl']:,.1f}\n"
-                        f"🎯 <b>Target 1:</b> ₹{lvls_i['t1_p']:,.1f} (+{lvls_i['t1_pct']}%) | <b>Target 2:</b> ₹{lvls_i['t2_p']:,.1f} (+{lvls_i['t2_pct']}%)\n"
-                        f"📈 <b>Setup:</b> {lvls_i['pattern']}\n"
-                        f"{'🟢 <b>Kyu Bullish lagta hai:</b>' if opt_type == 'CE' else '🔴 <b>Kyu Bearish lagta hai:</b>'} {html.escape(best['reason'])}\n"
-                        f"🕒 <b>AI Verified:</b> {ver_i['verified_at']}\n"
-                        f"{cmp_link_i}\n"
-                        f"⚠️ <i>SEBI Warning: Live OI + chart setup hai, broker app me lot margin verify karke strict SL follow karein.</i>"
-                    )
-                    log_fno_call(
-                        conn, "INTRADAY", sym, float(pick["strike"]), opt_type, oc["expiry"], int(lot),
-                        spot_live_i, ltp, lvls_i["sl_p"], lvls_i["t1_p"], lvls_i["t2_p"],
-                        pattern=lvls_i["pattern"], reason=best["reason"],
-                        is_estimated=False, gate_status="LIVE_SENT",
-                    )
-                    broadcast_to_subscribers(conn, _subs, msg)
-                except Exception as exc:
-                    logger.warning("Intraday F&O Desk error: %s", exc)
-            threading.Thread(target=_run_intraday_fno_desk, daemon=True).start()
-
-    # Periodic RAM trim (every 5 min) so bot-hosting.net stays well under 256MB
     if int(time.time()) % 300 < 40:
         _trim_ram()
 
-    # 2c. 14-Sector Wave Spike Radar (Every 5 min, 9:25 AM - 3:05 PM IST -> Zero single-stock spam!)
     if 925 <= hhmm <= 1505 and is_market_open_day(now_ist):
         sec_last_k = f"sector_wave_last_ts:{today_str}"
         sec_last_ts = int(get_state(conn, sec_last_k, "0") or "0")
@@ -6103,19 +6004,16 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                     logger.warning("Sector Wave Radar error: %s", exc)
             threading.Thread(target=_run_sec_radar, daemon=True).start()
 
-    # 2d. High-Conviction 80%+ Index Radar (SENSEX / NIFTY / BANKNIFTY — max 1/index/day, every 15 min)
     if 920 <= hhmm <= 1430 and is_market_open_day(now_ist):
         idx_last_k = f"idx_hc_last_ts:{today_str}"
         if int(time.time()) - int(get_state(conn, idx_last_k, "0") or "0") >= 900:
             set_state(conn, idx_last_k, str(int(time.time())))
             threading.Thread(target=run_high_conviction_index_radar, args=(client, conn, list(subs)), daemon=True).start()
 
-    # 2e. Auto 14-Day DB Cleanup (02:30 - 03:30 AM IST) -> Keeps storage & RAM super light!
     if 230 <= hhmm <= 330 and get_state(conn, "last_db_prune_date") != today_str:
         set_state(conn, "last_db_prune_date", today_str)
         threading.Thread(target=auto_prune_old_db_rows, args=(conn,), daemon=True).start()
 
-    # 2b. Live Market Hours (9:15 AM - 3:35 PM IST) Open Picks Outcome Watcher -> Instant Admin Learning Card on Target/SL Hit
     if 915 <= hhmm <= 1535 and is_market_open_day(now_ist):
         last_watch_ts = int(get_state(conn, "last_live_pick_watch_ts", "0") or "0")
         if int(time.time()) - last_watch_ts >= 300:
@@ -6127,28 +6025,19 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
                 daemon=True,
             ).start()
 
-    # 2c. Window 3 — 3:10 PM IST Late-Day / BTST Picks (fresh 12–3 PM non-exhausted setups only)
     if 1509 <= hhmm <= 1520 and is_market_open_day(now_ist) and get_state(conn, "last_310pm_btst_date") != today_str:
         send_310pm_btst_picks(conn, subs)
         set_state(conn, "last_310pm_btst_date", today_str)
 
-    # 3. 4:00 PM IST Today's Picks Report + Self-Learning Brain Update
     if 1600 <= hhmm <= 1612 and is_market_open_day(now_ist) and get_state(conn, "last_4pm_report_date") != today_str:
         send_daily_4pm_report(conn, subs=subs)
         run_daily_self_learning_engine(client, conn)
         set_state(conn, "last_4pm_report_date", today_str)
 
-    # 3b. 4:10 PM IST F&O Calls Day-End Report + Self-Learning AI Brain
-    if False and 1610 <= hhmm <= 1625 and is_market_open_day(now_ist) and get_state(conn, "last_410pm_fno_learn_date") != today_str:  # Disabled per user request
-        run_daily_fno_learning_engine(conn, send_admin_summary=True, subs=subs)
-        set_state(conn, "last_410pm_fno_learn_date", today_str)
-
-    # 4. Friday 4:15 PM IST Weekly Day-by-Day Report
     if now_ist.weekday() == 4 and 1613 <= hhmm <= 1625 and is_market_open_day(now_ist) and get_state(conn, "last_weekly_report_date") != today_str:
         send_weekly_report(conn, subs=subs)
         set_state(conn, "last_weekly_report_date", today_str)
 
-    # 5. Last Thursday (Monthly Expiry) 4:20 PM IST Monthly Recap Yes/No Prompt
     if now_ist.weekday() == 3 and (now_ist + timedelta(days=7)).month != now_ist.month and 1618 <= hhmm <= 1645:
         mkey = now_ist.strftime("%Y-%m")
         if get_state(conn, "last_monthly_report_month") != mkey:
@@ -6156,7 +6045,6 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
             broadcast_to_subscribers(conn, subs, f"🗓️ <b>MONTHLY EXPIRY RECAP ({now_ist.strftime('%B %Y')})</b>\n━━━━━━━━━━━━━━━━━━\nIs mahine ke sabhi picks ka date-by-date Boom / Target Hit & SL Hit recap dekhna chahte hain?", reply_markup=kb_m)
             set_state(conn, "last_monthly_report_month", mkey)
 
-    # 6. 8:00 PM IST Post-Market FII/DII Wrap (same-day final NSE FII/DII data)
     if 2000 <= hhmm <= 2015 and is_market_open_day(now_ist) and get_state(conn, "last_postmarket_date") != today_str:
         lines = []
         for lbl, sym in GLOBAL_TICKERS:
@@ -6167,14 +6055,12 @@ def maybe_send_scheduled_briefings(client: genai.Client, conn: sqlite3.Connectio
         broadcast_to_subscribers(conn, [s for s in subs if not s.get("only_top_picks")], f"🌆 <b>POST-MARKET FII/DII WRAP ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n" + "\n".join(lines) + f"\n\n🏦 <b>FII / DII Cash:</b>\n{fetch_nse_fii_dii()}")
         set_state(conn, "last_postmarket_date", today_str)
 
-    # 6c. 6:30 PM IST Institutional Bulk / Block Deals Wrap
     if 1830 <= hhmm <= 1845 and is_market_open_day(now_ist) and get_state(conn, "last_630pm_bulk_date") != today_str:
         bd = fetch_nse_bulk_deals_text()
         if "⚠️" not in bd:
             broadcast_to_subscribers(conn, [s for s in subs if not s.get("only_top_picks")], f"🏦 <b>6:30 PM INSTITUTIONAL BULK DEALS ({now_ist.strftime('%d %b %Y')})</b>\n━━━━━━━━━━━━━━━━━━\n{bd}")
         set_state(conn, "last_630pm_bulk_date", today_str)
 
-    # 7. 8:30 PM IST Market Newspaper Card
     if 2028 <= hhmm <= 2042 and get_state(conn, "last_nightly_digest_date") != today_str:
         send_newspaper_card(conn, subs=subs)
         set_state(conn, "last_nightly_digest_date", today_str)
@@ -6202,7 +6088,6 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
 
     alerts_sent = 0
     now_ts = int(time.time())
-    # Cap batches per cycle to protect free-tier daily quota; mark excess older items seen
     cap_items = max_batches * BATCH_SIZE
     for extra in candidates[cap_items:]:
         mark_seen(conn, extra["item_hash"], extra["source"], extra["title"], 0)
@@ -6237,7 +6122,6 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
                             )
                         conn.commit()
 
-                # Strict 5-Minute Freshness Gate + Stale Underlying Trade Date Check
                 pub_ep = int(item.get("published_epoch") or 0)
                 if pub_ep <= 0 or (now_ts - pub_ep) > INSTANT_MAX_AGE_SECONDS:
                     continue
@@ -6246,13 +6130,23 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
 
                 eligible = [s for s in subs if should_send_instant_to_user(s, a, item)]
                 if eligible and not dry_run:
-                    # Claim lock BEFORE broadcast so no parallel thread can send same event
                     record_sent_stock_event(conn, skey, a.category, item["title"], company_name=a.company_name, summary=item.get("summary", ""))
                     alert_text = format_flash_alert(item, a)
                     if broadcast_to_subscribers(conn, eligible, alert_text) > 0:
                         alerts_sent += 1
-                        # Non-blocking follow-up: send F&O Catalyst Setup separately AFTER instant alert (zero delay, max 5/day)
-                        if abs(a.impact_score) >= 75 and re.sub(r"\.(NS|BO)$", "", (a.ticker_or_code or "").upper().strip()) in FNO_LOT_SIZES:
+                        tk_clean_fno = re.sub(r"\.(NS|BO)$", "", (a.ticker_or_code or "").upper().strip())
+
+                        # SUB-3-SECOND F&O SNIPER V4 FAST-TRACK HOOK (non-blocking, zero LLM wait)
+                        if _FNO_SNIPER is not None and abs(a.impact_score) >= 75 and tk_clean_fno:
+                            _FNO_SNIPER.on_breaking_news(
+                                symbol=tk_clean_fno,
+                                headline=item["title"],
+                                sentiment="BULLISH" if a.impact_score > 0 else "BEARISH",
+                                impact_score=min(10, max(7, abs(int(a.impact_score)) // 10)),
+                            )
+
+                        # Existing Big F&O News Siren Alert follow-up
+                        if abs(a.impact_score) >= 75 and tk_clean_fno in FNO_LOT_SIZES:
                             _t_code = a.ticker_or_code
                             _t_score = int(a.impact_score)
                             _t_cat = a.category
@@ -6279,7 +6173,6 @@ def process_news_items(client: genai.Client, conn: sqlite3.Connection, raw_items
 
 
 def run_fast_exchange_radar(client: genai.Client, conn: sqlite3.Connection, dry_run: bool = False) -> None:
-    """5-second ultra-low-latency parallel NSE/BSE Direct JSON + Official RSS radar."""
     fast_feeds = [f for f in FEEDS if "NSE" in f["name"] or "BSE" in f["name"]]
     while True:
         try:
@@ -6332,6 +6225,7 @@ def main() -> None:
         raise RuntimeError("GEMINI_API_KEY is missing!")
     client = genai.Client(api_key=GEMINI_API_KEY)
     conn = init_db()
+    init_fno_ipo_addons(conn)
     register_bot_commands()
 
     if args.once:
@@ -6352,6 +6246,9 @@ def main() -> None:
     # Thread 1b: 1-Time 5-Year Historical Backtest Calibration in background
     if not get_state(conn, "backtest_5y_done"):
         threading.Thread(target=run_5yr_historical_backtest, args=(conn, None), daemon=True).start()
+
+    # Thread 1c: F&O Sniper V4 + IPO Radar 2:30 PM Auto-Broadcast Scheduler
+    start_fno_ipo_scheduler(conn)
 
     # Thread 2: 5-Second Ultra-Fast NSE/BSE Radar
     threading.Thread(target=run_fast_exchange_radar, args=(client, conn, args.dry_run), daemon=True).start()
