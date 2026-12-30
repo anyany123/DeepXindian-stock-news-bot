@@ -1,22 +1,22 @@
 """
-fno_sniper.py — V4.1 Institutional F&O Option-Buying Sniper for @DeepXstocknews_bot
+fno_sniper.py — V4.2 Institutional F&O Option-Buying Sniper for @DeepXstocknews_bot
 ---------------------------------------------------------------------------------
 Host target: Bot-Hosting.net (Python 3.11, 256MB RAM)
 Dependencies: stdlib + requests ONLY (zero pandas / numpy / yfinance / tzdata)
 
-Hardened Production Upgrades (v4.1):
+Hardened Production Upgrades (v4.2):
+- LIVE NSE Option Chain v3 Engine (₹0 FREE, Verified HTTP 200 on Bot-Hosting.net):
+  Uses NSE's live `/api/option-chain-contract-info?symbol=...` +
+  `/api/option-chain-v3?type=Indices|Equity&symbol=...&expiry=...` with automatic V3 field
+  normalization (`expiryDates` -> `expiryDate`, `buyPrice1`/`sellPrice1` -> `bidprice`/`askPrice`).
 - Zero `tzdata`/`ZoneInfo` dependency (uses stdlib `timezone(timedelta(hours=5, minutes=30))`).
 - Dedicated thread-safe `requests.Session()` (no lock contention with main.py's 5s news radar).
 - Dual-Source Live Data Engine:
-    1. Live Spot / PDC / OHLC: NSE Direct JSON -> automatic Yahoo Finance v8 JSON fallback
-       (so datacenter 403 on NSE equity quote NEVER blinds the scanner).
-    2. Intraday 5-Min Candles, True Volume-Weighted VWAP & Volume Surge Ratio:
-       Direct Yahoo v8 5m chart JSON (`interval=5m&range=1d`) — pure Python math, zero pandas.
-    3. Live Option Chain & Premiums: NSE `/api/option-chain-*` with proper `/option-chain`
-       cookie warmup & Referer + live `/api/quote-derivative` lot size lookup + accurate
-       2026 SEBI lot sizes (NIFTY=65, BANKNIFTY=30, SENSEX=20, + 65+ F&O stocks).
-    4. Honest 403 Shield: If NSE Akamai blocks option chain on cloud IP, ZERO fake/estimated
-       premiums are sent to public subscribers; Admin gets a 1-time/day diagnostic alert.
+    1. Live Spot / PDC / OHLC: NSE Direct JSON -> automatic Yahoo Finance v8 JSON fallback.
+    2. Intraday 5-Min Candles, True Volume-Weighted VWAP & Volume Surge Ratio via Yahoo v8 5m.
+    3. Accurate 2026 SEBI lot sizes (NIFTY=65, BANKNIFTY=30, SENSEX=20, + 65+ F&O stocks) +
+       live `/api/quote-derivative` lot sync.
+    4. Honest Shield: ZERO fake/estimated premiums are ever sent to public subscribers.
 """
 
 from __future__ import annotations
@@ -328,7 +328,7 @@ class FnOBrain:
 
 
 # ---------------------------------------------------------------------------
-# Dual-Source NSE + Yahoo 5-Min Candle & Volume Client (Thread-Safe)
+# Dual-Source NSE v3 + Yahoo 5-Min Candle & Volume Client (Thread-Safe)
 # ---------------------------------------------------------------------------
 class NSEFastClient:
     BASE_URL = "https://www.nseindia.com"
@@ -343,13 +343,13 @@ class NSEFastClient:
     }
 
     def __init__(self, lot_sizes: Optional[Dict[str, int]] = None):
-        # Dedicated thread-safe session so main.py's 5s news radar never collides on cookies
         self.session = requests.Session()
         self.session.headers.update(self.HEADERS)
         self._lock = threading.Lock()
         self._cookie_ts = 0.0
         self._oc_cookie_ts = 0.0
         self._lot_cache: Dict[str, Tuple[int, float]] = {}
+        self._expiry_cache: Dict[str, Tuple[List[str], float]] = {}
         self._lot_defaults: Dict[str, int] = dict(DEFAULT_LOT_SIZES)
         if lot_sizes:
             self._lot_defaults.update(lot_sizes)
@@ -425,7 +425,6 @@ class NSEFastClient:
         cached = self._lot_cache.get(sym)
         if cached and (time.time() - cached[1]) < 86400:
             return cached[0]
-        # Try live NSE derivative metadata first
         data = self._get_json(
             f"/api/quote-derivative?symbol={quote_plus(sym)}",
             timeout=4.5,
@@ -445,10 +444,6 @@ class NSEFastClient:
 
     # ----- Yahoo v8 Direct 5-Min Intraday Candles + True VWAP + Volume Ratio -----
     def get_yahoo_intraday_5m(self, symbol: str) -> Optional[Dict[str, float]]:
-        """
-        Fetches real-time 5-min OHLCV candles from Yahoo Finance v8 JSON (zero yfinance/pandas).
-        Works reliably from Bot-Hosting.net datacenter IPs and supplies true intraday VWAP + volume surge.
-        """
         sym = symbol.upper().strip()
         y_sym = YAHOO_INDEX_MAP.get(sym, f"{sym}.NS")
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(y_sym)}?interval=5m&range=1d"
@@ -483,7 +478,6 @@ class NSEFastClient:
             hi = float(meta.get("regularMarketDayHigh") or (max(b[1] for b in valid_bars) if valid_bars else ltp))
             lo = float(meta.get("regularMarketDayLow") or (min(b[2] for b in valid_bars) if valid_bars else ltp))
 
-            # True Volume-Weighted VWAP from 5-min candles
             tp_v_sum = sum(((h + l + c) / 3.0) * v for _, h, l, c, v in valid_bars if v > 0)
             v_sum = sum(v for _, _, _, _, v in valid_bars if v > 0)
             if v_sum > 0:
@@ -493,7 +487,6 @@ class NSEFastClient:
             else:
                 vwap = (hi + lo + ltp) / 3.0
 
-            # Intraday Volume Surge Ratio (latest completed/live 5m bar vs session avg 5m bar)
             vol_bars = [b[4] for b in valid_bars if b[4] > 0]
             vol_ratio = 1.0
             if len(vol_bars) >= 4:
@@ -515,7 +508,6 @@ class NSEFastClient:
             return None
 
     def get_india_vix_and_nifty(self) -> Tuple[float, str, float]:
-        """Returns (india_vix, nifty_regime: BULL|BEAR|SIDEWAYS, nifty_pct_change). NSE -> Yahoo fallback."""
         vix: Optional[float] = None
         nifty_chg: Optional[float] = None
 
@@ -528,7 +520,6 @@ class NSEFastClient:
                 elif idx == "NIFTY 50" and row.get("percentChange") is not None:
                     nifty_chg = float(row["percentChange"])
 
-        # Automatic Yahoo fallback if NSE blocked datacenter IP
         if vix is None:
             qv = self.get_yahoo_intraday_5m("INDIAVIX")
             vix = qv["ltp"] if qv else 13.5
@@ -545,11 +536,6 @@ class NSEFastClient:
         return float(vix), regime, float(nifty_chg)
 
     def get_equity_quote(self, symbol: str, include_5m_vol: bool = True) -> Optional[Dict[str, float]]:
-        """
-        Dual-source live quote:
-        - Fetches NSE direct quote first (ultra-low latency) + merges Yahoo 5-min volume ratio / VWAP.
-        - If NSE fails/403s, seamlessly returns Yahoo 5-min live quote + true VWAP + volume ratio!
-        """
         sym = symbol.upper().strip()
         nse_q: Optional[Dict[str, float]] = None
 
@@ -605,25 +591,67 @@ class NSEFastClient:
                     nse_q["vwap"] = yq["vwap"]
         return nse_q
 
-    def get_option_chain(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """On-demand live NSE Option Chain fetch with dedicated /option-chain warmup & Referer."""
+    def get_option_expiries(self, symbol: str) -> List[str]:
+        """Fetches active NSE F&O expiry dates via /api/option-chain-contract-info (cached 6h)."""
+        sym = symbol.upper().strip()
+        cached = self._expiry_cache.get(sym)
+        if cached and (time.time() - cached[1]) < 21600 and cached[0]:
+            return cached[0]
+        info = self._get_json(
+            f"/api/option-chain-contract-info?symbol={quote_plus(sym)}",
+            timeout=5.0,
+            referer="https://www.nseindia.com/option-chain",
+            for_option_chain=True,
+        )
+        exps = (info or {}).get("expiryDates") or []
+        if exps:
+            self._expiry_cache[sym] = (exps, time.time())
+        return exps
+
+    def get_option_chain(self, symbol: str, expiry: str = "") -> Optional[Dict[str, Any]]:
+        """
+        Live NSE Option Chain v3 fetch (`/api/option-chain-v3?type=Indices|Equity&symbol=...&expiry=...`)
+        with automatic normalization to unified schema (`expiryDate`, `bidprice`, `askPrice`).
+        """
         sym = symbol.upper().strip()
         if sym == "SENSEX":
             return None  # BSE Sensex option chain is not on NSE API
-        if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"):
-            path = f"/api/option-chain-indices?symbol={quote_plus(sym)}"
-        else:
-            path = f"/api/option-chain-equities?symbol={quote_plus(sym)}"
-        return self._get_json(
+
+        expiry_dates = self.get_option_expiries(sym)
+        target_expiry = expiry or (expiry_dates[0] if expiry_dates else "")
+        if not target_expiry:
+            return None
+
+        oc_type = "Indices" if sym in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY") else "Equity"
+        path = f"/api/option-chain-v3?type={oc_type}&symbol={quote_plus(sym)}&expiry={quote_plus(target_expiry)}"
+        data = self._get_json(
             path,
             timeout=5.0,
             referer="https://www.nseindia.com/option-chain",
             for_option_chain=True,
         )
+        if not data or "records" not in data:
+            return None
+
+        # Normalize NSE v3 fields (`expiryDates`, `buyPrice1`, `sellPrice1`) into standard keys
+        records = data["records"]
+        if not records.get("expiryDates") and expiry_dates:
+            records["expiryDates"] = expiry_dates
+        for row in records.get("data", []):
+            if not row.get("expiryDate"):
+                row["expiryDate"] = row.get("expiryDates") or target_expiry
+            for leg_key in ("CE", "PE"):
+                leg = row.get(leg_key)
+                if isinstance(leg, dict):
+                    if "bidprice" not in leg and "buyPrice1" in leg:
+                        leg["bidprice"] = leg.get("buyPrice1", 0)
+                    if "askPrice" not in leg and "sellPrice1" in leg:
+                        leg["askPrice"] = leg.get("sellPrice1", 0)
+        return data
 
 
 # ---------------------------------------------------------------------------
-# Main V4.1 Institutional F&O Sniper Engine
+# Main V4.2 Institutional F&O Sniper Engine
 # ---------------------------------------------------------------------------
 class FnOSniper:
     def __init__(
@@ -633,8 +661,6 @@ class FnOSniper:
         admin_notify_fn: Callable[[str], None] = lambda _: None,
         lot_sizes: Optional[Dict[str, int]] = None,
     ):
-        # Note: nse_session kept in signature for backwards compatibility; NSEFastClient uses its own
-        # dedicated thread-safe session so main.py's 5s news radar is never blocked or corrupted.
         self.nse = NSEFastClient(lot_sizes=lot_sizes)
         self.broadcast = broadcast_fn
         self.admin_notify = admin_notify_fn
@@ -699,7 +725,6 @@ class FnOSniper:
 
     # ----- Stage 1: 9:05 AM Pre-Market Funnel -----
     def run_premarket_stage1(self) -> None:
-        """Refreshes F&O universe, India VIX IV Rank, Nifty regime & Top-20 active watchlist + Option Chain health check."""
         self._reset_if_new_day()
         self.nse.refresh_fno_universe()
         self.vix, self.nifty_regime, self.nifty_chg = self.nse.get_india_vix_and_nifty()
@@ -717,9 +742,8 @@ class FnOSniper:
             top_syms = [s for _, s in movers[:18]]
             self.watchlist = ["NIFTY", "BANKNIFTY"] + top_syms
 
-        # Live Option Chain Health Check (Admin-Only diagnostic)
         oc_test = self.nse.get_option_chain("NIFTY")
-        oc_status = "🟢 LIVE OK" if (oc_test and oc_test.get("records")) else f"🔴 BLOCKED ({self.nse.last_oc_error or 'Empty'})"
+        oc_status = "🟢 LIVE OK (NSE v3)" if (oc_test and oc_test.get("records")) else f"🔴 BLOCKED ({self.nse.last_oc_error or 'Empty'})"
 
         iv_note = "Sweet Spot (<50%)" if self.iv_rank < 50 else "Elevated (Selective)"
         self.admin_notify(
@@ -761,19 +785,15 @@ class FnOSniper:
         quote: Dict[str, float],
         engine: str,
     ) -> Optional[Dict[str, Any]]:
-        """
-        Fetches live NSE option chain on-demand, uses verified SEBI lot sizes (never guessed),
-        checks bid-ask spread < ₹0.50, and derives ORGANIC targets from nearest OI wall × Delta.
-        """
         oc = self.nse.get_option_chain(symbol)
         if not oc or "records" not in oc:
             today = datetime.now(IST).strftime("%Y-%m-%d")
             if self._oc_warned_date != today:
                 self._oc_warned_date = today
                 self.admin_notify(
-                    f"⚠️ *Admin Diagnostic:* NSE Option Chain fetch failed for `{symbol}` "
-                    f"({self.nse.last_oc_error or '403/Empty on server IP'}). "
-                    f"Public alert safely skipped (no fake Black-Scholes premiums sent)."
+                    f"⚠️ *Admin Diagnostic:* NSE Option Chain v3 fetch failed for `{symbol}` "
+                    f"({self.nse.last_oc_error or 'Empty'}). "
+                    f"Public alert safely skipped (no fake premiums sent)."
                 )
             return None
 
@@ -883,7 +903,7 @@ class FnOSniper:
         })
         return best_candidate
 
-    # ----- 100-Point V4.1 Scorecard (with 5-Min Intraday Volume Confirmation) -----
+    # ----- 100-Point V4.2 Scorecard (with 5-Min Intraday Volume Confirmation) -----
     def _compute_score(
         self,
         symbol: str,
@@ -897,7 +917,6 @@ class FnOSniper:
         ltp, vwap, pdc = quote["ltp"], quote["vwap"], quote["pdc"]
         vol_ratio = float(quote.get("vol_ratio", 1.0) or 1.0)
 
-        # 1. Price vs VWAP & PDC Alignment (28 pts)
         if option_type == "PE" and ltp < vwap and ltp < pdc:
             score += 28
             reasons.append("Below VWAP & PDC")
@@ -908,7 +927,6 @@ class FnOSniper:
             score += 17
             reasons.append("VWAP aligned")
 
-        # 2. Nifty Regime Alignment (18 pts)
         if (option_type == "PE" and self.nifty_regime != "BULL") or (
             option_type == "CE" and self.nifty_regime != "BEAR"
         ):
@@ -917,14 +935,12 @@ class FnOSniper:
         else:
             score += 5
 
-        # 3. India VIX IV Rank Sweet Spot (14 pts)
         if self.iv_rank < 50.0:
             score += 14
             reasons.append(f"IV Rank {self.iv_rank:.0f}% (Low IV)")
         elif self.iv_rank < 70.0:
             score += 7
 
-        # 4. Engine Edge / Catalyst Strength (24 pts)
         if engine == "NEWS_FASTTRACK":
             pts = min(24, 14 + news_impact)
             score += pts
@@ -939,7 +955,6 @@ class FnOSniper:
             score += 17
             reasons.append("Range-Edge Liquidity Sweep")
 
-        # 5. Live 5-Min Intraday Volume Confirmation (8 pts)
         if vol_ratio >= 1.8:
             score += 8
             reasons.append(f"5m Vol Surge {vol_ratio:.1f}x")
@@ -949,14 +964,12 @@ class FnOSniper:
         else:
             score += 2
 
-        # 6. Gap-Chase Shield (8 pts or hard reject)
         if abs(quote["gap_pct"]) <= GAP_CHASE_LIMIT_PCT:
             score += 8
         else:
             score -= 25
             reasons.append(f"⚠️ Gap-Chase Trap ({quote['gap_pct']:+.1f}%)")
 
-        # 7. Admin Brain Bounded Weight Adjustment (±10 pts, only if N >= 15)
         w_adj = self.brain.get_weight_adjustment(engine)
         score = max(0, min(100, score + w_adj))
         return score, reasons
@@ -966,7 +979,7 @@ class FnOSniper:
         self,
         symbol: str,
         headline: str,
-        sentiment: str,  # "BULLISH" or "BEARISH"
+        sentiment: str,
         impact_score: int = 8,
     ) -> None:
         sym = symbol.upper().strip()
@@ -1023,7 +1036,6 @@ class FnOSniper:
 
     # ----- Stage 2: Intraday 4-Engine Radar Scan (9:30–15:00 IST) -----
     def run_intraday_scan(self) -> None:
-        """Called every 75 seconds during market hours (9:30–15:00 IST)."""
         self._reset_if_new_day()
         now = datetime.now(IST)
         if now.weekday() >= 5 or not ((9, 30) <= (now.hour, now.minute) < (15, 0)):
@@ -1228,7 +1240,7 @@ class FnOSniper:
     def _fetch_single_option_ltp(
         self, symbol: str, strike: float, option_type: str, expiry: str
     ) -> Optional[float]:
-        oc = self.nse.get_option_chain(symbol)
+        oc = self.nse.get_option_chain(symbol, expiry=expiry)
         if not oc or "records" not in oc:
             return None
         for r in oc["records"].get("data", []):

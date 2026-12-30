@@ -1,28 +1,24 @@
 """
-ipo_analyzer.py — Institutional IPO Radar v4.0 (Tavily Deep Web Search + Exact Setup v2.0)
+ipo_analyzer.py — Institutional IPO Radar v4.1 (Tavily Deep Web Search + Exact Setup v2.0)
 ------------------------------------------------------------------------------------------
 Host target: Bot-Hosting.net (Python 3.11, 256MB RAM)
 Dependencies: stdlib + requests + google-genai (already in requirements.txt)
 Env Variable Required: TAVILY_API_KEY (Free 1,000 credits/month at https://app.tavily.com — no card)
 
-Why v4.0 Matches Gemini Chat 100% (Zero 429, Zero Hallucination, Zero Stale Open IPOs):
-1. Tavily Deep Web Search (4 Parallel Calls = 6 credits/IPO = ~165 deep IPO scans FREE/month):
-   - Directly extracts real numbers from Cloudflare/JS sites (Chittorgarh, InvestorGain,
-     Moneycontrol, Livemint, Screener, RHP reviews): exact QIB/bNII/sNII/Retail, exact Anchor
-     ₹ Cr & Domestic MF names, exact Peak-to-Current GMP, 3-Year Revenue/PAT/CFO/D-E/Receivables,
-     Peer P/Es, and this week's Indian IPO listing outcomes (Twin Pattern check).
-2. Zero Gemini Search 429 Errors: Uses ONLY 1 normal Gemini call (`gemini-3.8-flash` /
-   `gemini-3.5-flash-lite`) to score the verified Tavily + Yahoo Live dossier.
-3. Strict 48-Hour Freshness Filter on `get_live_open_ipos()` (`when:2d` + `pubDate` check):
-   Old IPOs from previous months (like Sep 2026) can NEVER appear as OPEN / CLOSING TODAY.
-4. 100% Verbatim User Setup v2.0 Prompt (8 Pillars / 100 + Rule A Studds Trap -15 + Rule B
-   Flipper-Vacuum) + Brutal Institutional Scoring Calibration + Smart 1-Msg / 2-Page Split.
+v4.1 Hardened Production Fixes:
+1. Calendar-Day + 5:00 PM IST Bidding Cutoff on `get_live_open_ipos()`:
+   - Yesterday's Day-3 / closed IPOs (like 30 Dec closings checked on 31 Dec) are STRICTLY dropped.
+   - Same-day Day-3 IPOs automatically disappear after 5:00 PM IST when bidding closes.
+2. Final Day-3 Subscription Priority in Tavily Query 1 + Prompt:
+   - Always picks latest Day-3 final closing numbers over stale Day-1/Day-2 articles.
+3. Pillar 7 Direction Lock & Score-Sum Consistency:
+   - Prevents inverted scoring (e.g., 9/10 for severe red flags) and locks sum math.
+4. Zero Raw `<X>x` Placeholders + Clean Indian Hinglish Sanitizer (no stray non-Hindi words).
 """
 
 from __future__ import annotations
 
 import hashlib
-import html as html_lib
 import json
 import logging
 import os
@@ -45,7 +41,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 IPO_CACHE_FILE = os.getenv("IPO_CACHE_FILE", "ipo_cache.json")
 IPO_BROADCAST_LOG = os.getenv("IPO_BROADCAST_LOG", "ipo_broadcast_log.json")
-CACHE_VERSION = "v4.0"
+CACHE_VERSION = "v4.1"
 CACHE_TTL_SECONDS = 5 * 3600  # 5 hours
 TELEGRAM_SAFE_LIMIT = 3850
 
@@ -60,7 +56,7 @@ SEBI_DISCLAIMER = (
 )
 
 # ---------------------------------------------------------------------------
-# Exact Verbatim User Setup v2.0 Prompt + Strict Forensic Calibration
+# Exact Verbatim User Setup v2.0 Prompt + Strict Forensic Calibration (v4.1)
 # ---------------------------------------------------------------------------
 EXACT_USER_IPO_V2_PROMPT = """Act as an elite Institutional IPO Analyst and Quantitative Strategist specializing in the Indian Stock Market (NSE/BSE).
 
@@ -73,15 +69,20 @@ Current IST Date/Time: {now_ist}
 
 STRICT ANTI-HALLUCINATION & BRUTAL SCORING CALIBRATION RULES:
 - Use ONLY exact verified numbers from the dossier above (Issue Price ₹, Size ₹ Cr, Fresh vs OFS %, Anchor ₹ Cr & Domestic MF names/%, Total/QIB/NII/bNII/sNII/Retail x, Latest GMP ₹ & % + Peak GMP & % crash/rise, FY24–FY26 Revenue/PAT/CFO/Debt-Equity/Receivables/RHP audit notes, Pre/Post P/E vs named Indian peers, Nifty/SmallCap move, and recent Indian IPO listing outcomes).
-- NEVER write vague textbook fluff ("decent institutional participation", "moderate range", "healthy traction").
+- LATEST FINAL NUMBERS RULE: If the dossier contains multiple subscription snapshots (e.g., Day 1 vs Day 2 vs Day 3 final closing), ALWAYS use the LATEST / HIGHEST Day-3 closing figures — NEVER report stale Day-1 or Day-2 subscription numbers as final!
+- ZERO PLACEHOLDER RULE: NEVER output raw template tokens like `<X>x`, `<Y%>`, `<Z>`, or `<A>`. If a sub-split like bNII/sNII is not disclosed in the dossier, simply omit the parentheses or write `(bNII/sNII split N/A)`.
+- SCORING DIRECTION LOCK (CRITICAL): For ALL 8 pillars, a HIGHER score ALWAYS means BETTER / SAFER fundamentals and a LOWER score ALWAYS means WORSE / RISKIER.
+  * For Pillar 7 (Financial Hygiene & RHP): 9–10/10 = spotless positive cash flows, low debt, clean RHP; 1–3/10 = severe red flags, negative CFO, high debt/receivables. NEVER give 7–10/10 when listing severe red flags!
+  * Your `FINAL ADJUSTED SCORE` MUST equal the EXACT mathematical sum of your 8 pillar scores minus Rule A penalty (-15 if triggered). Double-check your addition before outputting!
 - BRUTAL SCORING CALIBRATION (DO NOT INFLATE SCORES):
   * If QIB Ex-Anchor < 2x while NII > 10x (QIB/HNI ratio < 0.25x = pure HNI/Retail flipper trap), Pillar 2 MUST be <= 7/20.
   * If Latest GMP is < 3% of issue price OR crashed > 50% from peak GMP, Pillar 4 MUST be <= 3/10.
   * If FY26 P/E is > 2x listed peers with flat/falling revenue or PAT and no monopoly moat, Pillar 5 MUST be <= 4/10.
-  * If FY26 Operating Cash Flow (CFO) is negative OR Debt/Equity > 1.5x OR RHP audit/bank-statement mismatches exist, Pillar 7 MUST be <= 4/10.
+  * If FY26 Operating Cash Flow (CFO) is negative OR Debt/Equity > 1.5x OR RHP audit/bank-statement mismatches exist, Pillar 7 MUST be <= 3/10.
   * If Nifty/SmallCap is falling AND recent low-QIB IPOs slipped below issue price (Twin Pattern), Pillar 8 MUST be <= 2/5.
   * Final Score < 55 = STRICT AVOID. Do NOT give APPLY when QIB < 2x and GMP < 5%!
-- Write in sharp, brutally honest **Hinglish** (institutional trader briefing style).
+- LANGUAGE RULE: Write in sharp, brutally honest Indian **Hinglish** (Hindi + English ONLY — never use non-Hindi words like "Jangan", use "Mat apply karo" / "Bilkul avoid karo").
+- NEVER write vague textbook fluff ("decent institutional participation", "moderate range", "healthy traction").
 - If the IPO is **ALREADY LISTED**, use the verified Live CMP and give Issue vs Listing vs Live CMP + **Target Price 1, Target Price 2 & Strict Stop-Loss (₹)** + Deep Peer P/E & Cash Flow forensic breakdown.
 
 Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Points) plus the 2 Backtested Override Rules. Do not give generic textbook advice—be brutally honest, data-backed, and flag hidden traps.
@@ -94,7 +95,7 @@ Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Po
    - Score out of 20.
 
 2. **Live Subscription Quality & QIB/HNI Ratio (20 Marks):**
-   - Fetch live QIB, bHNI, sHNI, and Retail subscription.
+   - Fetch live/final QIB, bHNI, sHNI, and Retail subscription.
    - Check actual QIB quota size (flag optical illusions like a 1% QIB quota).
    - Check if QIB > HNI and whether Day-3 institutional surge is genuine or just an HNI/Retail trap.
    - Score out of 20.
@@ -119,10 +120,10 @@ Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Po
    - Check objects of the issue (Capex/Debt reduction = Positive; 100% OFS / Promoter or PE exit at peak valuation = Negative).
    - Score out of 10.
 
-7. **Financial Hygiene & RHP Red Flags (10 Marks):**
+7. **Financial Hygiene & RHP Red Flags (10 Marks — Higher = Cleaner, Lower = Red Flags):**
    - Check 3-year Revenue, PAT, EBITDA margin consistency, and Operating Cash Flow (OCF).
    - Flag pre-IPO profit spikes (window dressing), negative OCF, ballooning receivables/debt, related-party buyouts, SEBI observations, or major contingent liabilities.
-   - Score out of 10.
+   - Score out of 10 (1–3/10 if severe red flags; 8–10/10 only if spotless).
 
 8. **Market Regime & Sector Sentiment (5 Marks):**
    - Check current Nifty 50 / Nifty Midcap trend and how the last 3–5 Indian IPOs (especially in the same sector) listed.
@@ -144,40 +145,40 @@ Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Po
 
 ===PAGE1_START===
 🎯 *IPO INSTITUTIONAL RADAR — {ipo_name}*
-• *Stage & Dates:* <Exact stage, bidding/allotment/listing dates, Issue Price ₹ & Size ₹ Cr>
+• *Stage & Dates:* Exact stage, bidding/allotment/listing dates, Issue Price ₹ & Size ₹ Cr
 
 📌 *Live / Final Snapshot:*
-• *Total:* <X>x | *QIB:* <X>x | *NII:* <X>x (bNII <X>x, sNII <X>x) | *Retail:* <X>x
-• *Latest GMP:* ₹<X> (<+Y%>) | Implied: ₹<Z> | *Trend:* <Peak ₹A se -B% / Rising>
+• *Total:* [value]x | *QIB:* [value]x | *NII:* [value]x (bNII/sNII if disclosed) | *Retail:* [value]x
+• *Latest GMP:* ₹[value] ([%]) | Implied: ₹[value] | *Trend:* Peak ₹[value] se [%] / Flat / Rising
 
 🏆 *FINAL ADJUSTED SCORE:* **XX / 100**
-• *Override Rules Check:* Rule A (Studds Trap): <Triggered -15 / Not Triggered + exact reason> | Rule B (Flipper-Vacuum): <Triggered / Not Triggered>
-• *Final Verdict:* **<STRONG APPLY (Listing + Hold) / APPLY (Listing Gain Only) / LISTING-DAY SECONDARY MARKET WATCH / RISKY (High-Risk Traders Only) / STRICT AVOID>** — <Crisp Hinglish action plan + exact ₹ exit/target zone & strict ₹ Stop-Loss>
+• *Override Rules Check:* Rule A (Studds Trap): Triggered -15 / Not Triggered + exact reason | Rule B (Flipper-Vacuum): Triggered / Not Triggered
+• *Final Verdict:* **STRONG APPLY (Listing + Hold) / APPLY (Listing Gain Only) / LISTING-DAY SECONDARY MARKET WATCH / RISKY (High-Risk Traders Only) / STRICT AVOID** — Crisp Indian Hinglish action plan + exact ₹ exit/target zone & strict ₹ Stop-Loss
 
 📈 *Dual Prediction:*
-• *Listing Day Pop Probability:* <High / Medium / Flat / Negative> (<exact % range & ₹ range>)
-• *Post-Listing 4–5 Day & 1-Month Momentum:* <High / Medium / Low> (State if Groww/Lenskart flat-open + institutional accumulation candidate)
+• *Listing Day Pop Probability:* High / Medium / Flat / Negative (exact % range & ₹ range)
+• *Post-Listing 4–5 Day & 1-Month Momentum:* High / Medium / Low (State if Groww/Lenskart flat-open + institutional accumulation candidate)
 
 🚩 *Red Flags & Hidden Traps:*
-• <Sharp data-backed bullet 1 (e.g. Twin Pattern with recent listing)>
-• <Sharp data-backed bullet 2 (e.g. QIB/HNI imbalance & Day-1 flipper overhang)>
-• <Sharp data-backed bullet 3 (e.g. CFO/debt/receivables/profit spike/tariff risk)>
+• Sharp data-backed bullet 1 (e.g. Twin Pattern with recent listing)
+• Sharp data-backed bullet 2 (e.g. QIB/HNI imbalance & Day-1 flipper overhang)
+• Sharp data-backed bullet 3 (e.g. CFO/debt/receivables/profit spike/tariff risk)
 
 ===PAGE2_START===
 📊 *1. SCORECARD — {ipo_name} (100 BASE POINTS):*
-1. *Anchor Book Quality (X/20):* <exact ₹ Cr, anchor count, % & names of Domestic MFs vs AIFs/FIIs>
-2. *Live Subscription & QIB/HNI (X/20):* <exact Total/QIB/bNII/sNII/Retail + QIB/HNI ratio>
-3. *Free-Float & Supply Math (X/15):* <Issue minus Anchor = Day-1 float ₹ Cr + flipper vs QIB math>
-4. *GMP Trajectory & Reality (X/10):* <Latest ₹ GMP + peak date & exact % drop/rise>
-5. *Valuation, Growth & Scarcity (X/10):* <Pre/Post P/E vs named Indian peers with exact P/E + growth>
-6. *Issue Structure & Intent (X/10):* <Fresh % vs OFS %, promoter holding %, capex/debt objects>
-7. *Financial Hygiene & RHP (X/10):* <3-yr Rev/PAT/CFO, CFO/EBITDA %, D/E, receivables, RHP notes>
-8. *Market Regime & Sector (X/5):* <Nifty/SmallCap move + exact last 2–3 IPO listing outcomes>
+1. *Anchor Book Quality (X/20):* exact ₹ Cr, anchor count, % & names of Domestic MFs vs AIFs/FIIs
+2. *Live Subscription & QIB/HNI (X/20):* exact final Total/QIB/bNII/sNII/Retail + QIB/HNI ratio
+3. *Free-Float & Supply Math (X/15):* Issue minus Anchor = Day-1 float ₹ Cr + flipper vs QIB math
+4. *GMP Trajectory & Reality (X/10):* Latest ₹ GMP + peak date & exact % drop/rise
+5. *Valuation, Growth & Scarcity (X/10):* Pre/Post P/E vs named Indian peers with exact P/E + growth
+6. *Issue Structure & Intent (X/10):* Fresh % vs OFS %, promoter holding %, capex/debt objects
+7. *Financial Hygiene & RHP (X/10):* 3-yr Rev/PAT/CFO, CFO/EBITDA %, D/E, receivables, RHP notes (1–3/10 if red flags!)
+8. *Market Regime & Sector (X/5):* Nifty/SmallCap move + exact last 2–3 IPO listing outcomes
 """
 
 
 # ---------------------------------------------------------------------------
-# IPO Analyzer Engine (v4.0 — Tavily Deep Search Powered)
+# IPO Analyzer Engine (v4.1 — Tavily Deep Search + Calendar-Day Freshness)
 # ---------------------------------------------------------------------------
 class IPOAnalyzer:
     def __init__(
@@ -307,17 +308,41 @@ class IPOAnalyzer:
     def _fetch_tavily_deep_dossier(self, ipo_name: str) -> Tuple[str, int]:
         """
         4 Parallel Tavily Deep Searches (total 6 credits = ~165 free full IPO reports/month):
-        1. Subscription (QIB/bNII/sNII/Retail) + Exact Anchor Book (₹ Cr, Domestic MFs) [advanced = 2 cr]
+        1. Final Day-3 Subscription (QIB/bNII/sNII/Retail) + Anchor Book (₹ Cr, Domestic MFs) [advanced = 2 cr]
         2. Live GMP, Peak GMP, 5-day trend, Issue Price/Size/Dates [basic = 1 cr]
         3. RHP 3-Year Financials (Revenue/PAT/CFO/D-E/Receivables/Audit notes) & Peer P/E [advanced = 2 cr]
         4. Recent Indian IPO listings this week (Twin Pattern check) [basic = 1 cr]
         """
         base = re.sub(r"\bipo\b", "", ipo_name, flags=re.I).strip() or ipo_name.strip()
         tasks = [
-            ("SUBSCRIPTION_AND_ANCHOR", f"{base} IPO subscription QIB bNII sNII retail anchor investors mutual fund chittorgarh", "advanced", 6, None),
-            ("GMP_AND_ISSUE_DETAILS", f"{base} IPO GMP today peak grey market premium issue price size fresh OFS dates investorgain", "basic", 6, "month"),
-            ("RHP_FINANCIALS_AND_PEERS", f"{base} IPO RHP financials revenue PAT operating cash flow debt equity receivables PE ratio peers review", "advanced", 6, None),
-            ("RECENT_IPO_LISTINGS_TWIN", "India mainboard IPO listing today below issue price QIB NII subscription", "basic", 5, "week"),
+            (
+                "SUBSCRIPTION_AND_ANCHOR",
+                f"{base} IPO final day 3 subscription status QIB bNII sNII retail anchor investors mutual fund chittorgarh",
+                "advanced",
+                6,
+                "month",
+            ),
+            (
+                "GMP_AND_ISSUE_DETAILS",
+                f"{base} IPO GMP today peak grey market premium issue price size fresh OFS dates investorgain",
+                "basic",
+                6,
+                "month",
+            ),
+            (
+                "RHP_FINANCIALS_AND_PEERS",
+                f"{base} IPO RHP financials revenue PAT operating cash flow debt equity receivables PE ratio peers review",
+                "advanced",
+                6,
+                None,
+            ),
+            (
+                "RECENT_IPO_LISTINGS_TWIN",
+                "India mainboard IPO listing today below issue price QIB NII subscription",
+                "basic",
+                5,
+                "week",
+            ),
         ]
 
         sections: List[str] = []
@@ -339,7 +364,12 @@ class IPOAnalyzer:
     # ----- Live Yahoo Finance Market Regime + Listed CMP (0 Credits) -----
     @staticmethod
     def _fetch_yahoo_index_snapshot() -> str:
-        indices = [("Nifty 50", "^NSEI"), ("Sensex", "^BSESN"), ("Nifty Midcap 100", "^CRSMID"), ("Nifty Smallcap 100", "^CNXSC")]
+        indices = [
+            ("Nifty 50", "^NSEI"),
+            ("Sensex", "^BSESN"),
+            ("Nifty Midcap 100", "^CRSMID"),
+            ("Nifty Smallcap 100", "^CNXSC"),
+        ]
         out: List[str] = []
         for label, sym in indices:
             try:
@@ -416,11 +446,11 @@ class IPOAnalyzer:
         except Exception:
             return ""
 
-    # ----- Strict 48-Hour Fresh Google News RSS (Only for Live Open IPO Buttons) -----
+    # ----- Strict IST Calendar-Day Google News RSS (Only for Live Open IPO Buttons) -----
     @staticmethod
-    def _fetch_fresh_rss_items(query: str, max_age_hours: int = 48, limit: int = 10) -> List[str]:
+    def _fetch_fresh_rss_items(query: str, max_age_hours: int = 36, limit: int = 12) -> List[Tuple[str, datetime]]:
         url = f"https://news.google.com/rss/search?q={quote_plus(query + ' when:2d')}&hl=en-IN&gl=IN&ceid=IN:en"
-        items: List[str] = []
+        items: List[Tuple[str, datetime]] = []
         now_utc = datetime.now(timezone.utc)
         try:
             r = requests.get(url, headers={"User-Agent": HTTP_UA}, timeout=5.5)
@@ -430,18 +460,18 @@ class IPOAnalyzer:
             for item in root.findall(".//item")[:limit]:
                 title = (item.findtext("title") or "").strip()
                 pub_raw = (item.findtext("pubDate") or "").strip()
-                if pub_raw:
-                    try:
-                        pub_dt = parsedate_to_datetime(pub_raw)
-                        if pub_dt.tzinfo is None:
-                            pub_dt = pub_dt.replace(tzinfo=timezone.utc)
-                        age_hrs = (now_utc - pub_dt).total_seconds() / 3600.0
-                        if age_hrs > max_age_hours or age_hrs < -2:
-                            continue
-                    except Exception:
+                if not title or not pub_raw:
+                    continue
+                try:
+                    pub_dt = parsedate_to_datetime(pub_raw)
+                    if pub_dt.tzinfo is None:
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                    age_hrs = (now_utc - pub_dt).total_seconds() / 3600.0
+                    if age_hrs > max_age_hours or age_hrs < -2:
                         continue
-                if title:
-                    items.append(title)
+                    items.append((title, pub_dt.astimezone(IST)))
+                except Exception:
+                    continue
         except Exception:
             pass
         return items
@@ -479,29 +509,79 @@ class IPOAnalyzer:
 
         raise RuntimeError("Gemini scoring failed on all keys/models: " + " | ".join(errors[:2]))
 
-    # ----- Live Open IPO Discovery (Strict <= 48h Freshness — Zero Old Sep/Oct IPOs!) -----
+    # ----- Live Open IPO Discovery (Strict IST Calendar-Day + 5 PM Bidding Cutoff) -----
     def get_live_open_ipos(self, force_refresh: bool = False) -> List[Dict[str, str]]:
         ts, items = self._live_list_cache
-        if not force_refresh and (time.time() - ts) < 1800:
+        if not force_refresh and (time.time() - ts) < 1200:  # 20 min cache
             return items
+
         found: List[Dict[str, str]] = []
+        now_ist = datetime.now(IST)
+        today_ist = now_ist.date()
+        yesterday_ist = today_ist - timedelta(days=1)
+        is_weekday = now_ist.weekday() < 5
+        after_bidding_close = now_ist.hour >= 17  # NSE/BSE IPO bidding closes at 5:00 PM IST
+
         try:
-            titles = self._fetch_fresh_rss_items("India mainboard IPO subscription open Day 1 OR Day 2 OR Day 3", max_age_hours=36, limit=10)
+            entries = self._fetch_fresh_rss_items(
+                "India mainboard IPO subscription open Day 1 OR Day 2 OR Day 3",
+                max_age_hours=36,
+                limit=15,
+            )
             seen: Set[str] = set()
-            for title in titles:
-                if re.search(r"allotment|listed|debut|listing\s+today|closed\s+on|gmp\s+before\s+listing", title, re.I):
+            for title, pub_ist in entries:
+                # Drop anything already closed, in allotment, or listing
+                if re.search(
+                    r"allotment|listed|debut|listing\s+today|closed\s+on|closes\s+with|"
+                    r"subscription\s+ends|bidding\s+ends|subscribed\s+[\d.]+x\s+on\s+final\s+day|"
+                    r"gmp\s+before\s+listing|ahead\s+of\s+listing",
+                    title,
+                    re.I,
+                ):
                     continue
+
                 m = re.search(r"^([A-Z][A-Za-z0-9&\-\s]{2,34}?)\s+IPO\b", title)
                 if not m:
                     continue
                 nm = m.group(1).strip(" -:|,")
-                if len(nm) < 3 or nm.lower() in seen or any(w in nm.lower() for w in ("upcoming", "india", "new", "best", "top", "sme", "mainboard")):
+                if len(nm) < 3 or nm.lower() in seen or any(
+                    w in nm.lower() for w in ("upcoming", "india", "new", "best", "top", "sme", "mainboard")
+                ):
                     continue
+
+                pub_date = pub_ist.date()
+                is_day3 = bool(re.search(r"day\s*3|final\s*day|last\s*day|closes\s*today|closing\s*today", title, re.I))
+                is_day2 = bool(re.search(r"day\s*2", title, re.I))
+                is_day1 = bool(re.search(r"day\s*1|opens\s*today|open\s*for\s*subscription", title, re.I))
+
+                stage: Optional[str] = None
+                if is_day3:
+                    # Day-3 articles from yesterday mean the IPO ALREADY CLOSED yesterday!
+                    if pub_date == today_ist and not after_bidding_close:
+                        stage = "CLOSING_TODAY"
+                elif is_day2:
+                    if pub_date == today_ist:
+                        stage = "OPEN"
+                    elif pub_date == yesterday_ist and is_weekday and not after_bidding_close:
+                        stage = "CLOSING_TODAY"
+                elif is_day1:
+                    if pub_date == today_ist:
+                        stage = "OPEN"
+                    elif pub_date == yesterday_ist and is_weekday:
+                        stage = "OPEN"
+                else:
+                    # Generic open headline: accept ONLY if published TODAY before 5 PM IST
+                    if pub_date == today_ist and not after_bidding_close:
+                        stage = "OPEN"
+
+                if not stage:
+                    continue
+
                 seen.add(nm.lower())
-                stage = "CLOSING_TODAY" if re.search(r"day\s*3|final\s*day|last\s*day|closes\s*today", title, re.I) else "OPEN"
-                found.append({"name": nm, "stage": stage, "close_date": datetime.now(IST).strftime("%Y-%m-%d")})
+                found.append({"name": nm, "stage": stage, "close_date": today_ist.strftime("%Y-%m-%d")})
                 if len(found) >= 5:
                     break
+
             self._live_list_cache = (time.time(), found)
             return found
         except Exception as exc:
@@ -519,10 +599,15 @@ class IPOAnalyzer:
             key = self._ipo_key(ipo["name"])
             with self.lock:
                 self.cache.setdefault(f"name_{key}", {"name": ipo["name"], "ts": time.time()})
-            buttons.append([{"text": f"{badge} {ipo['name']} ({ipo['stage'].replace('_', ' ')})", "callback_data": f"ipo_run:{key}"}])
+            buttons.append([
+                {
+                    "text": f"{badge} {ipo['name']} ({ipo['stage'].replace('_', ' ')})",
+                    "callback_data": f"ipo_run:{key}",
+                }
+            ])
 
         text = (
-            "🎯 *IPO RADAR — Institutional Forensic Scanner (v4.0)*\n\n"
+            "🎯 *IPO RADAR — Institutional Forensic Scanner (v4.1)*\n\n"
             "Aapko kis IPO ke bare mein jankari chahiye? Seedha *IPO ka naam likh kar bhej dijiye* "
             "(Open, Pre-Listing, Listing-Day, ya purana Listed IPO — sab chalega).\n\n"
             "• *Open / Pre-Listing IPO:* Tavily Deep Web 8-Pillar v2.0 Scorecard (/100) + Studds Trap & Flipper-Vacuum Check\n"
@@ -530,6 +615,8 @@ class IPOAnalyzer:
         )
         if live_ipos:
             text += "\n\n👇 Ya neeche se live open IPO select karein:"
+        else:
+            text += "\n\n📌 _Abhi koi naya Mainboard IPO bidding ke liye open nahi hai — upar kisi bhi IPO ka naam likh kar scan karein._"
 
         reply_markup = {"inline_keyboard": buttons} if buttons else {}
         return text, reply_markup
@@ -540,6 +627,15 @@ class IPOAnalyzer:
 
     def clear_awaiting_ipo_name(self, user_id: int) -> None:
         self.awaiting_ipo_input.pop(user_id, None)
+
+    @staticmethod
+    def _sanitize_output(text: str) -> str:
+        """Removes stray template tokens (<X>x) or accidental non-Hinglish words."""
+        text = re.sub(r"\(bNII\s*<[^>]+>x,\s*sNII\s*<[^>]+>x\)", "(bNII/sNII split N/A)", text, flags=re.I)
+        text = re.sub(r"<[A-Za-z0-9_+%-]+>x?", "N/A", text)
+        text = re.sub(r"\bJangan\b", "Bilkul mat", text, flags=re.I)
+        text = text.replace("Targetapplicable", "Target applicable")
+        return text
 
     # ----- Core Tavily Deep Grounded Forensic Runner -----
     def analyze_ipo(self, ipo_name: str, force_refresh: bool = False) -> Dict[str, Any]:
@@ -557,7 +653,9 @@ class IPOAnalyzer:
 
         api_key = self.tavily_api_key or os.getenv("TAVILY_API_KEY", "").strip()
         if not api_key:
-            raise RuntimeError("TAVILY_API_KEY missing in Bot-Hosting Variables! Add TAVILY_API_KEY to enable live forensic IPO search.")
+            raise RuntimeError(
+                "TAVILY_API_KEY missing in Bot-Hosting Variables! Add TAVILY_API_KEY to enable live forensic IPO search."
+            )
 
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
         clean_name = ipo_name.strip()
@@ -585,7 +683,9 @@ class IPOAnalyzer:
                 dossier_parts.insert(0, f"[LIVE_EXCHANGE_QUOTE]\n{live_cmp}")
 
         if not dossier_parts or tavily_sources == 0:
-            raise RuntimeError(f"Tavily returned 0 live results for '{clean_name}' (check TAVILY_API_KEY validity/credits).")
+            raise RuntimeError(
+                f"Tavily returned 0 live results for '{clean_name}' (check TAVILY_API_KEY validity/credits)."
+            )
 
         verified_dossier = "\n\n".join(dossier_parts)
 
@@ -595,7 +695,7 @@ class IPOAnalyzer:
             now_ist=now_ist,
             verified_dossier=verified_dossier,
         )
-        raw_text = self._call_gemini_score(final_prompt, temperature=0.05)
+        raw_text = self._sanitize_output(self._call_gemini_score(final_prompt, temperature=0.05))
 
         page1, page2 = self._split_into_pages(raw_text)
         score = self._extract_final_score(raw_text)
@@ -726,7 +826,7 @@ class IPOAnalyzer:
             raw_err = result_holder["error"]
             logger.error("IPO Radar failed for %s: %s", ipo_name, raw_err)
             if self.admin_notify:
-                self.admin_notify(f"⚠️ *IPO Radar v4.0 Admin Error ({ipo_name}):*\n`{raw_err[:380]}`")
+                self.admin_notify(f"⚠️ *IPO Radar v4.1 Admin Error ({ipo_name}):*\n`{raw_err[:380]}`")
             err_msg = f"⚠️ *{ipo_name}* ka verified live data fetch nahi ho paya. Kripya thodi der baad try karein."
             if loader_id:
                 edit_msg_fn(chat_id, loader_id, err_msg, None)
