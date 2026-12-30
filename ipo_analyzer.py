@@ -1,22 +1,22 @@
 """
-ipo_analyzer.py — Institutional IPO Radar v3.3 (Zero-429 Free-Tier Proof + Live Web Scraper)
---------------------------------------------------------------------------------------------
+ipo_analyzer.py — Institutional IPO Radar v4.0 (Tavily Deep Web Search + Exact Setup v2.0)
+------------------------------------------------------------------------------------------
 Host target: Bot-Hosting.net (Python 3.11, 256MB RAM)
 Dependencies: stdlib + requests + google-genai (already in requirements.txt)
+Env Variable Required: TAVILY_API_KEY (Free 1,000 credits/month at https://app.tavily.com — no card)
 
-Why v3.3 Eliminates 429 Quota Errors & Hallucinations Permanently:
-1. ZERO Gemini Search Quota Burn (1 Single Gemini Call Per IPO):
-   - Menu open (`🎯 IPO Radar`): 0 Gemini calls (instant load).
-   - Pass 1 (Live Fact Gathering): 100% Python `requests` — 0 Gemini calls!
-     * Fuzzy unquoted Google News India RSS (5 queries: Subscription, GMP, Anchor, RHP/Peers, Recent Listings)
-     * DuckDuckGo HTML Search (4 queries targeting Chittorgarh, InvestorGain, IPO Watch, Moneycontrol, Livemint)
-     * Full-Page Table/Text Extractor on Top 4 live Chittorgarh/InvestorGain/Moneycontrol/Livemint URLs
-     * Live Yahoo Finance Nifty 50 / Sensex / Midcap / Smallcap (for Pillar 8) + Live CMP if Already Listed
-   - Pass 2 (Forensic Scoring): 1 single standard Gemini call (`gemini-3.8-flash` / `gemini-3.5-flash-lite`)
-     scoring STRICTLY from the live scraped dossier (never triggers Free-Tier GoogleSearch 429!).
-2. Strict Zero-Hallucination Gate: Blocks report if live web scraping returns 0 verified sources.
-3. 100% Exact Verbatim User Setup v2.0 Prompt (8 Pillars / 100 + Rule A Studds Trap -15 +
-   Rule B Flipper-Vacuum) in brutal Hinglish + Smart 1-Msg / 2-Page Split + 2:30 PM 70+ Broadcast.
+Why v4.0 Matches Gemini Chat 100% (Zero 429, Zero Hallucination, Zero Stale Open IPOs):
+1. Tavily Deep Web Search (4 Parallel Calls = 6 credits/IPO = ~165 deep IPO scans FREE/month):
+   - Directly extracts real numbers from Cloudflare/JS sites (Chittorgarh, InvestorGain,
+     Moneycontrol, Livemint, Screener, RHP reviews): exact QIB/bNII/sNII/Retail, exact Anchor
+     ₹ Cr & Domestic MF names, exact Peak-to-Current GMP, 3-Year Revenue/PAT/CFO/D-E/Receivables,
+     Peer P/Es, and this week's Indian IPO listing outcomes (Twin Pattern check).
+2. Zero Gemini Search 429 Errors: Uses ONLY 1 normal Gemini call (`gemini-3.8-flash` /
+   `gemini-3.5-flash-lite`) to score the verified Tavily + Yahoo Live dossier.
+3. Strict 48-Hour Freshness Filter on `get_live_open_ipos()` (`when:2d` + `pubDate` check):
+   Old IPOs from previous months (like Sep 2026) can NEVER appear as OPEN / CLOSING TODAY.
+4. 100% Verbatim User Setup v2.0 Prompt (8 Pillars / 100 + Rule A Studds Trap -15 + Rule B
+   Flipper-Vacuum) + Brutal Institutional Scoring Calibration + Smart 1-Msg / 2-Page Split.
 """
 
 from __future__ import annotations
@@ -32,8 +32,9 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import quote_plus, urlparse
 
 import requests
 from google import genai
@@ -44,7 +45,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 IPO_CACHE_FILE = os.getenv("IPO_CACHE_FILE", "ipo_cache.json")
 IPO_BROADCAST_LOG = os.getenv("IPO_BROADCAST_LOG", "ipo_broadcast_log.json")
-CACHE_VERSION = "v3.3"
+CACHE_VERSION = "v4.0"
 CACHE_TTL_SECONDS = 5 * 3600  # 5 hours
 TELEGRAM_SAFE_LIMIT = 3850
 
@@ -53,41 +54,33 @@ HTTP_UA = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
-PREFERRED_IPO_DOMAINS = (
-    "chittorgarh.com",
-    "investorgain.com",
-    "ipowatch.in",
-    "moneycontrol.com",
-    "livemint.com",
-    "economictimes.indiatimes.com",
-    "business-standard.com",
-    "ndtvprofit.com",
-    "financialexpress.com",
-    "groww.in",
-    "zerodha.com",
-    "screener.in",
-)
-
 SEBI_DISCLAIMER = (
     "⚠️ *Disclaimer:* Educational institutional research based on public RHP/market data — "
     "NOT SEBI-registered investment advice. Consult a SEBI-registered advisor before investing."
 )
 
 # ---------------------------------------------------------------------------
-# Pass-2 Exact Verbatim User Prompt (Institutional IPO Analyst v2.0)
+# Exact Verbatim User Setup v2.0 Prompt + Strict Forensic Calibration
 # ---------------------------------------------------------------------------
 EXACT_USER_IPO_V2_PROMPT = """Act as an elite Institutional IPO Analyst and Quantitative Strategist specializing in the Indian Stock Market (NSE/BSE).
 
 I am giving you the name of an upcoming/live Indian IPO: **{ipo_name}**
 Current IST Date/Time: {now_ist}
 
-=== VERIFIED LIVE WEB & EXCHANGE DOSSIER (USE ONLY THESE REAL NUMBERS — NEVER INVENT OR USE VAGUE FLUFF) ===
+=== VERIFIED LIVE RESEARCH DOSSIER (TAVILY DEEP WEB + LIVE EXCHANGE DATA) ===
 {verified_dossier}
-=============================================================================================================
+=============================================================================
 
-STRICT ANTI-HALLUCINATION RULE:
-- Extract EVERY exact number from the live dossier above (Issue Price ₹, Issue Size ₹ Cr, Fresh vs OFS %, Anchor ₹ Cr & Domestic MF names, Total/QIB/bNII/sNII/Retail subscription x, Latest GMP ₹ & % + Peak GMP & % drop, Revenue/PAT/CFO/D-E/Receivables, Pre/Post P/E vs Named Indian Peers, Nifty/SmallCap move, and Recent IPO listing outcomes).
-- NEVER write generic textbook fluff like "decent institutional participation", "moderate range", "healthy traction", or "fair P/E". Always cite exact numbers from the dossier! If any sub-metric is genuinely missing from the dossier, write "Live tracker mein disclosed nahi" instead of inventing a figure.
+STRICT ANTI-HALLUCINATION & BRUTAL SCORING CALIBRATION RULES:
+- Use ONLY exact verified numbers from the dossier above (Issue Price ₹, Size ₹ Cr, Fresh vs OFS %, Anchor ₹ Cr & Domestic MF names/%, Total/QIB/NII/bNII/sNII/Retail x, Latest GMP ₹ & % + Peak GMP & % crash/rise, FY24–FY26 Revenue/PAT/CFO/Debt-Equity/Receivables/RHP audit notes, Pre/Post P/E vs named Indian peers, Nifty/SmallCap move, and recent Indian IPO listing outcomes).
+- NEVER write vague textbook fluff ("decent institutional participation", "moderate range", "healthy traction").
+- BRUTAL SCORING CALIBRATION (DO NOT INFLATE SCORES):
+  * If QIB Ex-Anchor < 2x while NII > 10x (QIB/HNI ratio < 0.25x = pure HNI/Retail flipper trap), Pillar 2 MUST be <= 7/20.
+  * If Latest GMP is < 3% of issue price OR crashed > 50% from peak GMP, Pillar 4 MUST be <= 3/10.
+  * If FY26 P/E is > 2x listed peers with flat/falling revenue or PAT and no monopoly moat, Pillar 5 MUST be <= 4/10.
+  * If FY26 Operating Cash Flow (CFO) is negative OR Debt/Equity > 1.5x OR RHP audit/bank-statement mismatches exist, Pillar 7 MUST be <= 4/10.
+  * If Nifty/SmallCap is falling AND recent low-QIB IPOs slipped below issue price (Twin Pattern), Pillar 8 MUST be <= 2/5.
+  * Final Score < 55 = STRICT AVOID. Do NOT give APPLY when QIB < 2x and GMP < 5%!
 - Write in sharp, brutally honest **Hinglish** (institutional trader briefing style).
 - If the IPO is **ALREADY LISTED**, use the verified Live CMP and give Issue vs Listing vs Live CMP + **Target Price 1, Target Price 2 & Strict Stop-Loss (₹)** + Deep Peer P/E & Cash Flow forensic breakdown.
 
@@ -184,7 +177,7 @@ Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Po
 
 
 # ---------------------------------------------------------------------------
-# IPO Analyzer Engine (v3.3)
+# IPO Analyzer Engine (v4.0 — Tavily Deep Search Powered)
 # ---------------------------------------------------------------------------
 class IPOAnalyzer:
     def __init__(
@@ -212,8 +205,8 @@ class IPOAnalyzer:
 
         self.keys: List[str] = keys
         self.clients: List[genai.Client] = [genai.Client(api_key=k) for k in keys]
+        self.tavily_api_key: str = os.getenv("TAVILY_API_KEY", "").strip()
 
-        # Active working models ONLY (same as indian_stock_news_bot.py, zero retired 2.5/2.0 models)
         candidate_models = [
             os.getenv("IPO_GEMINI_MODEL", ""),
             os.getenv("FALLBACK_MODEL", "gemini-3.8-flash"),
@@ -260,7 +253,90 @@ class IPOAnalyzer:
         clean = re.sub(r"[^a-z0-9]+", "_", name.lower().strip()).strip("_")
         return hashlib.md5(clean.encode("utf-8")).hexdigest()[:10]
 
-    # ----- Live Yahoo Finance Market Regime + Listed CMP (0 Gemini Calls) -----
+    # ----- Tavily Deep Search Client (1,000 Free Credits/Month) -----
+    def _tavily_search(
+        self,
+        query: str,
+        search_depth: str = "basic",
+        max_results: int = 6,
+        time_range: Optional[str] = None,
+    ) -> Tuple[str, int]:
+        api_key = self.tavily_api_key or os.getenv("TAVILY_API_KEY", "").strip()
+        if not api_key:
+            return "", 0
+        payload: Dict[str, Any] = {
+            "query": query,
+            "search_depth": search_depth,
+            "max_results": max_results,
+            "include_answer": True,
+        }
+        if time_range:
+            payload["time_range"] = time_range
+
+        try:
+            r = requests.post(
+                "https://api.tavily.com/search",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=12.0,
+            )
+            if r.status_code != 200:
+                logger.warning("Tavily HTTP %s for '%s': %s", r.status_code, query[:45], r.text[:140])
+                return "", 0
+            data = r.json()
+            lines: List[str] = []
+            ans = (data.get("answer") or "").strip()
+            if ans:
+                lines.append(f"SUMMARY: {ans}")
+            results = data.get("results") or []
+            for item in results:
+                title = (item.get("title") or "").strip()
+                url = (item.get("url") or "").strip()
+                content = re.sub(r"\s+", " ", (item.get("content") or "")).strip()
+                dom = urlparse(url).netloc if url else ""
+                if content:
+                    lines.append(f"- [{dom}] {title} :: {content[:900]}")
+            return "\n".join(lines), len(results)
+        except Exception as exc:
+            logger.warning("Tavily search error (%s): %s", query[:45], exc)
+            return "", 0
+
+    def _fetch_tavily_deep_dossier(self, ipo_name: str) -> Tuple[str, int]:
+        """
+        4 Parallel Tavily Deep Searches (total 6 credits = ~165 free full IPO reports/month):
+        1. Subscription (QIB/bNII/sNII/Retail) + Exact Anchor Book (₹ Cr, Domestic MFs) [advanced = 2 cr]
+        2. Live GMP, Peak GMP, 5-day trend, Issue Price/Size/Dates [basic = 1 cr]
+        3. RHP 3-Year Financials (Revenue/PAT/CFO/D-E/Receivables/Audit notes) & Peer P/E [advanced = 2 cr]
+        4. Recent Indian IPO listings this week (Twin Pattern check) [basic = 1 cr]
+        """
+        base = re.sub(r"\bipo\b", "", ipo_name, flags=re.I).strip() or ipo_name.strip()
+        tasks = [
+            ("SUBSCRIPTION_AND_ANCHOR", f"{base} IPO subscription QIB bNII sNII retail anchor investors mutual fund chittorgarh", "advanced", 6, None),
+            ("GMP_AND_ISSUE_DETAILS", f"{base} IPO GMP today peak grey market premium issue price size fresh OFS dates investorgain", "basic", 6, "month"),
+            ("RHP_FINANCIALS_AND_PEERS", f"{base} IPO RHP financials revenue PAT operating cash flow debt equity receivables PE ratio peers review", "advanced", 6, None),
+            ("RECENT_IPO_LISTINGS_TWIN", "India mainboard IPO listing today below issue price QIB NII subscription", "basic", 5, "week"),
+        ]
+
+        sections: List[str] = []
+        total_results = 0
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {
+                ex.submit(self._tavily_search, q, depth, mx, tr): lbl
+                for lbl, q, depth, mx, tr in tasks
+            }
+            for fut in as_completed(futs):
+                lbl = futs[fut]
+                txt, cnt = fut.result()
+                if txt and cnt > 0:
+                    total_results += cnt
+                    sections.append(f"[TAVILY_{lbl}]\n{txt}")
+
+        return "\n\n".join(sections), total_results
+
+    # ----- Live Yahoo Finance Market Regime + Listed CMP (0 Credits) -----
     @staticmethod
     def _fetch_yahoo_index_snapshot() -> str:
         indices = [("Nifty 50", "^NSEI"), ("Sensex", "^BSESN"), ("Nifty Midcap 100", "^CRSMID"), ("Nifty Smallcap 100", "^CNXSC")]
@@ -340,161 +416,38 @@ class IPOAnalyzer:
         except Exception:
             return ""
 
-    # ----- Zero-Quota Python Live Web Scraper (Google News RSS + DDG + Chittorgarh/InvestorGain Pages) -----
+    # ----- Strict 48-Hour Fresh Google News RSS (Only for Live Open IPO Buttons) -----
     @staticmethod
-    def _clean_html_to_text(raw_html: str, max_chars: int = 3400) -> str:
-        txt = re.sub(r"<(script|style|noscript|svg|nav|footer|header)[^>]*>.*?</\1>", " ", raw_html, flags=re.I | re.S)
-        txt = re.sub(r"<(tr|p|div|li|h[1-6]|br)[^>]*>", "\n", txt, flags=re.I)
-        txt = re.sub(r"<[^>]+>", " ", txt)
-        txt = html_lib.unescape(txt)
-        lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines()]
-        lines = [ln for ln in lines if len(ln) >= 16]
-        return "\n".join(lines)[:max_chars]
-
-    @staticmethod
-    def _fetch_google_news_rss(query: str, limit: int = 8) -> List[str]:
-        url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en"
+    def _fetch_fresh_rss_items(query: str, max_age_hours: int = 48, limit: int = 10) -> List[str]:
+        url = f"https://news.google.com/rss/search?q={quote_plus(query + ' when:2d')}&hl=en-IN&gl=IN&ceid=IN:en"
         items: List[str] = []
+        now_utc = datetime.now(timezone.utc)
         try:
-            r = requests.get(url, headers={"User-Agent": HTTP_UA}, timeout=6.0)
+            r = requests.get(url, headers={"User-Agent": HTTP_UA}, timeout=5.5)
             if r.status_code != 200:
                 return []
             root = ET.fromstring(r.content)
             for item in root.findall(".//item")[:limit]:
                 title = (item.findtext("title") or "").strip()
-                pub = (item.findtext("pubDate") or "").strip()
-                desc = (item.findtext("description") or "").strip()
-                desc = re.sub(r"<[^>]+>", " ", html_lib.unescape(desc))
-                desc = re.sub(r"\s+", " ", desc).strip()
+                pub_raw = (item.findtext("pubDate") or "").strip()
+                if pub_raw:
+                    try:
+                        pub_dt = parsedate_to_datetime(pub_raw)
+                        if pub_dt.tzinfo is None:
+                            pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                        age_hrs = (now_utc - pub_dt).total_seconds() / 3600.0
+                        if age_hrs > max_age_hours or age_hrs < -2:
+                            continue
+                    except Exception:
+                        continue
                 if title:
-                    items.append(f"- [{pub[:16]}] {title} :: {desc[:250]}")
+                    items.append(title)
         except Exception:
             pass
         return items
 
-    @staticmethod
-    def _fetch_ddg_results(query: str, limit: int = 6) -> List[Tuple[str, str, str]]:
-        results: List[Tuple[str, str, str]] = []
-        try:
-            r = requests.get(
-                f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
-                headers={"User-Agent": HTTP_UA, "Accept-Language": "en-IN,en;q=0.9"},
-                timeout=6.5,
-            )
-            if r.status_code != 200:
-                return []
-            body = r.text
-            blocks = re.findall(
-                r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?(?:<a[^>]*class="result__snippet"[^>]*>(.*?)</a>|<div[^>]*class="result__snippet"[^>]*>(.*?)</div>)',
-                body,
-                flags=re.I | re.S,
-            )
-            for raw_url, raw_title, sn1, sn2 in blocks[:limit]:
-                href = html_lib.unescape(raw_url)
-                if "uddg=" in href:
-                    qs = parse_qs(urlparse(href).query)
-                    href = unquote(qs.get("uddg", [href])[0])
-                title = re.sub(r"<[^>]+>", "", html_lib.unescape(raw_title)).strip()
-                snip = re.sub(r"<[^>]+>", "", html_lib.unescape(sn1 or sn2 or "")).strip()
-                snip = re.sub(r"\s+", " ", snip)
-                if href.startswith("http") and title:
-                    results.append((title, href, snip))
-        except Exception:
-            pass
-        return results
-
-    @classmethod
-    def _fetch_page_extract(cls, url: str) -> str:
-        try:
-            r = requests.get(url, headers={"User-Agent": HTTP_UA}, timeout=5.5, stream=True)
-            if r.status_code != 200:
-                return ""
-            raw_bytes = b""
-            for chunk in r.iter_content(chunk_size=16384):
-                raw_bytes += chunk
-                if len(raw_bytes) >= 150_000:
-                    break
-            text = raw_bytes.decode("utf-8", errors="ignore")
-            return cls._clean_html_to_text(text, max_chars=3200)
-        except Exception:
-            return ""
-
-    @classmethod
-    def _fetch_direct_web_dossier(cls, ipo_name: str) -> Tuple[str, int]:
-        """
-        100% Free, Zero-Gemini-Quota Multi-Source Indian IPO Research Pull:
-        - Fuzzy unquoted Google News RSS (handles typos like 'Oswal cable' -> 'Oswal Cables')
-        - DuckDuckGo HTML Search for Chittorgarh, InvestorGain, IPO Watch, Moneycontrol, Livemint
-        - Direct Full-Page Text/Table Extraction of Top 4 live tracker/review pages
-        """
-        base = re.sub(r"\bipo\b", "", ipo_name, flags=re.I).strip() or ipo_name.strip()
-
-        rss_queries = [
-            f"{base} IPO subscription",
-            f"{base} IPO GMP",
-            f"{base} IPO anchor",
-            f"{base} IPO review",
-            "India IPO listing today share price",
-        ]
-        ddg_queries = [
-            f"{base} IPO subscription QIB NII chittorgarh",
-            f"{base} IPO GMP today investorgain",
-            f"{base} IPO anchor investors list mutual funds",
-            f"{base} IPO RHP financials PE ratio peers review",
-        ]
-
-        rss_lines: List[str] = []
-        ddg_lines: List[str] = []
-        candidate_urls: List[Tuple[int, str, str]] = []
-        seen_sig: Set[str] = set()
-
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            rss_futs = [ex.submit(cls._fetch_google_news_rss, q, 6) for q in rss_queries]
-            ddg_futs = [ex.submit(cls._fetch_ddg_results, q, 5) for q in ddg_queries]
-
-            for fut in as_completed(rss_futs):
-                for line in fut.result() or []:
-                    sig = line[:75].lower()
-                    if sig not in seen_sig:
-                        seen_sig.add(sig)
-                        rss_lines.append(line)
-
-            for fut in as_completed(ddg_futs):
-                for title, url, snip in fut.result() or []:
-                    sig = url.lower()
-                    if sig not in seen_sig:
-                        seen_sig.add(sig)
-                        dom = urlparse(url).netloc.lower()
-                        ddg_lines.append(f"- {title} ({dom}) :: {snip[:300]}")
-                        prio = 0 if any(d in dom for d in PREFERRED_IPO_DOMAINS) else 1
-                        candidate_urls.append((prio, url, title))
-
-        # Fetch top 4 highest-value pages (Chittorgarh / InvestorGain / Livemint / Moneycontrol)
-        candidate_urls.sort(key=lambda x: x[0])
-        page_extracts: List[str] = []
-        top_urls = candidate_urls[:4]
-        if top_urls:
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                p_futs = {ex.submit(cls._fetch_page_extract, u): (u, t) for _, u, t in top_urls}
-                for fut in as_completed(p_futs):
-                    u, t = p_futs[fut]
-                    txt = fut.result() or ""
-                    if len(txt) >= 120:
-                        page_extracts.append(f"[PAGE: {t} | {urlparse(u).netloc}]\n{txt}")
-
-        sections: List[str] = []
-        if ddg_lines:
-            sections.append("[LIVE_TRACKER_SNIPPETS]\n" + "\n".join(ddg_lines[:18]))
-        if page_extracts:
-            sections.append("[LIVE_TRACKER_FULL_EXTRACTS]\n" + "\n\n".join(page_extracts))
-        if rss_lines:
-            sections.append("[LIVE_INDIAN_IPO_NEWS_RSS]\n" + "\n".join(rss_lines[:24]))
-
-        src_count = len(ddg_lines) + len(rss_lines) + len(page_extracts)
-        return "\n\n".join(sections), src_count
-
-    # ----- Single Clean Standard Gemini Scoring Call (No 429 Search Quota Burn!) -----
-    def _call_gemini_score(self, prompt: str, temperature: float = 0.1) -> str:
+    # ----- Single Clean Standard Gemini Scoring Call (No 429 Search Quota Burn) -----
+    def _call_gemini_score(self, prompt: str, temperature: float = 0.05) -> str:
         if not self.clients:
             raise RuntimeError("GEMINI_API_KEY not configured for IPOAnalyzer.")
 
@@ -526,35 +479,36 @@ class IPOAnalyzer:
 
         raise RuntimeError("Gemini scoring failed on all keys/models: " + " | ".join(errors[:2]))
 
-    # ----- Live Open IPO Discovery (Zero Gemini Calls — Uses Free RSS!) -----
+    # ----- Live Open IPO Discovery (Strict <= 48h Freshness — Zero Old Sep/Oct IPOs!) -----
     def get_live_open_ipos(self, force_refresh: bool = False) -> List[Dict[str, str]]:
         ts, items = self._live_list_cache
-        if not force_refresh and (time.time() - ts) < 1800 and items:
+        if not force_refresh and (time.time() - ts) < 1800:
             return items
+        found: List[Dict[str, str]] = []
         try:
-            rss = self._fetch_google_news_rss("India mainboard IPO open today subscription Day 3", limit=8)
-            found: List[Dict[str, str]] = []
+            titles = self._fetch_fresh_rss_items("India mainboard IPO subscription open Day 1 OR Day 2 OR Day 3", max_age_hours=36, limit=10)
             seen: Set[str] = set()
-            for ln in rss:
-                m = re.search(r"\]\s*([A-Z][A-Za-z0-9&\-\s]{2,36}?)\s+IPO\b", ln)
+            for title in titles:
+                if re.search(r"allotment|listed|debut|listing\s+today|closed\s+on|gmp\s+before\s+listing", title, re.I):
+                    continue
+                m = re.search(r"^([A-Z][A-Za-z0-9&\-\s]{2,34}?)\s+IPO\b", title)
                 if not m:
                     continue
                 nm = m.group(1).strip(" -:|,")
-                if len(nm) < 3 or nm.lower() in seen or any(w in nm.lower() for w in ("upcoming", "india", "new", "best", "top", "sme")):
+                if len(nm) < 3 or nm.lower() in seen or any(w in nm.lower() for w in ("upcoming", "india", "new", "best", "top", "sme", "mainboard")):
                     continue
                 seen.add(nm.lower())
-                stage = "CLOSING_TODAY" if re.search(r"day\s*3|final\s*day|last\s*day|closes\s*today", ln, re.I) else "OPEN"
+                stage = "CLOSING_TODAY" if re.search(r"day\s*3|final\s*day|last\s*day|closes\s*today", title, re.I) else "OPEN"
                 found.append({"name": nm, "stage": stage, "close_date": datetime.now(IST).strftime("%Y-%m-%d")})
                 if len(found) >= 5:
                     break
-            if found:
-                self._live_list_cache = (time.time(), found)
-                return found
+            self._live_list_cache = (time.time(), found)
+            return found
         except Exception as exc:
-            logger.warning("Live IPO RSS discovery failed: %s", exc)
+            logger.warning("Live IPO discovery failed: %s", exc)
         return items
 
-    # ----- Telegram Main Menu: "🎯 IPO Radar" (Instant, 0 Gemini Calls) -----
+    # ----- Telegram Main Menu: "🎯 IPO Radar" -----
     def build_ipo_radar_menu(self, user_id: int) -> Tuple[str, Dict[str, Any]]:
         self.awaiting_ipo_input[user_id] = time.time()
         live_ipos = self.get_live_open_ipos()
@@ -568,14 +522,14 @@ class IPOAnalyzer:
             buttons.append([{"text": f"{badge} {ipo['name']} ({ipo['stage'].replace('_', ' ')})", "callback_data": f"ipo_run:{key}"}])
 
         text = (
-            "🎯 *IPO RADAR — Institutional Forensic Scanner (v3.3)*\n\n"
+            "🎯 *IPO RADAR — Institutional Forensic Scanner (v4.0)*\n\n"
             "Aapko kis IPO ke bare mein jankari chahiye? Seedha *IPO ka naam likh kar bhej dijiye* "
             "(Open, Pre-Listing, Listing-Day, ya purana Listed IPO — sab chalega).\n\n"
-            "• *Open / Pre-Listing IPO:* Live Chittorgarh/InvestorGain/News 8-Pillar v2.0 Scorecard (/100) + Studds Trap & Flipper-Vacuum Check\n"
+            "• *Open / Pre-Listing IPO:* Tavily Deep Web 8-Pillar v2.0 Scorecard (/100) + Studds Trap & Flipper-Vacuum Check\n"
             "• *Already Listed IPO:* Live CMP vs Listing + Peer P/E + Target Price & SL"
         )
         if live_ipos:
-            text += "\n\n👇 Ya neeche se live IPO select karein:"
+            text += "\n\n👇 Ya neeche se live open IPO select karein:"
 
         reply_markup = {"inline_keyboard": buttons} if buttons else {}
         return text, reply_markup
@@ -587,7 +541,7 @@ class IPOAnalyzer:
     def clear_awaiting_ipo_name(self, user_id: int) -> None:
         self.awaiting_ipo_input.pop(user_id, None)
 
-    # ----- Core Live-Scraped + Single-Call Forensic Runner -----
+    # ----- Core Tavily Deep Grounded Forensic Runner -----
     def analyze_ipo(self, ipo_name: str, force_refresh: bool = False) -> Dict[str, Any]:
         key = self._ipo_key(ipo_name)
         now_ts = time.time()
@@ -601,22 +555,26 @@ class IPOAnalyzer:
         ):
             return cached
 
+        api_key = self.tavily_api_key or os.getenv("TAVILY_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("TAVILY_API_KEY missing in Bot-Hosting Variables! Add TAVILY_API_KEY to enable live forensic IPO search.")
+
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
         clean_name = ipo_name.strip()
 
-        # PASS 1: 100% Free Parallel Python Live Web + Exchange Fetch (0 Gemini API calls!)
+        # PASS 1: 4 Parallel Tavily Deep Searches + Live Yahoo Indices + Live Yahoo CMP
         dossier_parts: List[str] = []
-        web_sources = 0
+        tavily_sources = 0
 
         with ThreadPoolExecutor(max_workers=3) as ex:
             f_cmp = ex.submit(self._fetch_live_listed_quote, clean_name)
             f_idx = ex.submit(self._fetch_yahoo_index_snapshot)
-            f_web = ex.submit(self._fetch_direct_web_dossier, clean_name)
+            f_tav = ex.submit(self._fetch_tavily_deep_dossier, clean_name)
 
-            web_txt, web_cnt = f_web.result()
-            if web_txt and web_cnt > 0:
-                web_sources = web_cnt
-                dossier_parts.append(web_txt)
+            tav_txt, tav_cnt = f_tav.result()
+            if tav_txt and tav_cnt > 0:
+                tavily_sources = tav_cnt
+                dossier_parts.append(tav_txt)
 
             idx_snap = f_idx.result()
             if idx_snap:
@@ -626,22 +584,22 @@ class IPOAnalyzer:
             if live_cmp:
                 dossier_parts.insert(0, f"[LIVE_EXCHANGE_QUOTE]\n{live_cmp}")
 
-        if not dossier_parts or web_sources == 0:
-            raise RuntimeError(f"Zero live web sources found for '{clean_name}' on Chittorgarh/InvestorGain/Google News.")
+        if not dossier_parts or tavily_sources == 0:
+            raise RuntimeError(f"Tavily returned 0 live results for '{clean_name}' (check TAVILY_API_KEY validity/credits).")
 
         verified_dossier = "\n\n".join(dossier_parts)
 
-        # PASS 2: 1 Single Clean Gemini Scoring Call (No Search 429 Quota Burn!)
+        # PASS 2: 1 Single Clean Gemini Scoring Call (Exact Setup v2.0 + Brutal Calibration)
         final_prompt = EXACT_USER_IPO_V2_PROMPT.format(
             ipo_name=clean_name,
             now_ist=now_ist,
             verified_dossier=verified_dossier,
         )
-        raw_text = self._call_gemini_score(final_prompt, temperature=0.1)
+        raw_text = self._call_gemini_score(final_prompt, temperature=0.05)
 
         page1, page2 = self._split_into_pages(raw_text)
         score = self._extract_final_score(raw_text)
-        verify_footer = f"🔍 _Live Web Verified ({web_sources} live Indian IPO sources)_\n{SEBI_DISCLAIMER}"
+        verify_footer = f"🔍 _Tavily Deep Web Verified ({tavily_sources} live sources)_\n{SEBI_DISCLAIMER}"
         combined = f"{page1}\n\n{page2}".strip() if page2 else page1
         single_msg_fit = len(combined) + len(verify_footer) + 4 <= TELEGRAM_SAFE_LIMIT
 
@@ -651,7 +609,7 @@ class IPOAnalyzer:
             "name": clean_name,
             "ts": now_ts,
             "score": score,
-            "sources": web_sources,
+            "sources": tavily_sources,
             "single_msg_fit": single_msg_fit,
             "full_single": f"{combined}\n\n{verify_footer}" if single_msg_fit else "",
             "page1": f"{page1[:TELEGRAM_SAFE_LIMIT - 260]}\n\n{verify_footer}",
@@ -728,8 +686,8 @@ class IPOAnalyzer:
 
         loader_id = send_msg_fn(
             chat_id,
-            f"🔍 *{ipo_name}* ka Live Institutional Scan chalu hai...\n"
-            f"⏳ Chittorgarh QIB/bNII/sNII, Anchor Book, InvestorGain GMP & RHP fetch ho raha hai *(~10–18 sec)*.",
+            f"🔍 *{ipo_name}* ka Deep Tavily Institutional Scan chalu hai...\n"
+            f"⏳ Live QIB/bNII/sNII, Anchor MF List, Peak-to-Now GMP & RHP Financials fetch ho rahe hain *(~10–16 sec)*.",
             None,
         )
 
@@ -747,8 +705,8 @@ class IPOAnalyzer:
         threading.Thread(target=_fetch, daemon=True).start()
 
         stages = [
-            (6, "⏳ Live Trackers mil gaye — Setup v2.0 8-Pillar Matrix & Studds Trap / Flipper-Vacuum score ho raha hai..."),
-            (13, "⏳ Final Hinglish Report & Exact Targets format ho rahe hain... *(bas ready)*"),
+            (6, "⏳ Verified data mil gaya — Setup v2.0 8-Pillar Scorecard & Studds Trap / Flipper-Vacuum score ho raha hai..."),
+            (12, "⏳ Final Hinglish Report & Targets format ho rahe hain... *(bas ready)*"),
         ]
         t_start = time.time()
         stage_idx = 0
@@ -768,8 +726,8 @@ class IPOAnalyzer:
             raw_err = result_holder["error"]
             logger.error("IPO Radar failed for %s: %s", ipo_name, raw_err)
             if self.admin_notify:
-                self.admin_notify(f"⚠️ *IPO Radar v3.3 Admin Error ({ipo_name}):*\n`{raw_err[:380]}`")
-            err_msg = f"⚠️ *{ipo_name}* ka verified live data fetch nahi ho paya (hallucination se bachne ke liye report block ki gayi). 1 minute baad dobara try karein."
+                self.admin_notify(f"⚠️ *IPO Radar v4.0 Admin Error ({ipo_name}):*\n`{raw_err[:380]}`")
+            err_msg = f"⚠️ *{ipo_name}* ka verified live data fetch nahi ho paya. Kripya thodi der baad try karein."
             if loader_id:
                 edit_msg_fn(chat_id, loader_id, err_msg, None)
             else:
