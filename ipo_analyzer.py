@@ -1,25 +1,20 @@
 """
-ipo_analyzer.py — Institutional IPO Radar v4.2 (NSE Live Official IPO API + Tavily Deep Web)
+ipo_analyzer.py — Institutional IPO Radar v4.3 (NSE Live Official IPO API + Tavily Deep Web)
 --------------------------------------------------------------------------------------------
 Host target: Bot-Hosting.net (Python 3.11, 256MB RAM)
 Dependencies: stdlib + requests + google-genai (already in requirements.txt)
 Env Variable Required: TAVILY_API_KEY (Free 1,000 credits/month at https://app.tavily.com — no card)
 
-v4.2 Hybrid Exchange + Deep Web Architecture (₹0 FREE, Verified HTTP 200 on Bot-Hosting.net):
-1. NSE Official Live Open IPOs (`/api/ipo-current-issue`):
-   - Real-time exchange-verified open IPO list. When NSE returns `200 []`, ZERO stale/closed
-     buttons are ever shown (eliminates yesterday's closed IPO bug permanently).
-2. NSE Official Zero-Delay Subscription Book (`/api/ipo-detail?symbol=...&series=...`):
-   - Pulls exact live exchange QIB / FII / DII / NII (bNII/sNII) / Retail / Total `bidDetails`
-     with ZERO indexing delay — completely solves the Day-3 2:30 PM QIB surge lag!
-3. Admin NSE Block Alert (1h anti-spam cooldown):
-   - If NSE blocks (HTTP 403/401/429) or fails on any IPO endpoint, sends an immediate
-     Admin-only Telegram alert while seamlessly switching to Tavily + IST RSS backup.
-4. Tavily Deep Web Search (4 Parallel Calls = 6 credits/IPO):
-   - Extracts Anchor Book (Domestic MF names & ₹ Cr), Peak-to-Current GMP, RHP 3-Year
-     Revenue/PAT/CFO/D-E/Receivables, Peer P/Es, and recent listing Twin Pattern.
-5. Exact User Setup v2.0 (8 Pillars / 100 + Rule A Studds Trap -15 + Rule B Flipper-Vacuum)
-   with Pillar-7 direction lock, exact sum check, and clean Indian Hinglish sanitizer.
+v4.3 Production Upgrades:
+1. Removed dead `/api/ipo-past-issues` endpoint (eliminates false HTTP 404 Admin alerts).
+2. Zero Daily Empty 2:30 PM Messages: When 0 Mainboard IPOs are closing today, stays 100% silent.
+3. Admin-First 2:30 PM Mainboard Closing-Day Flow:
+   - Step 1 (Admin Only): "Aaj [IPO] Mainboard IPO close ho raha hai — analysis chal raha hai..."
+   - Step 2 (Admin Only): Full report delivered to Admin first (regardless of score).
+   - Step 3 (Public Broadcast): Sent to all users ONLY if Mainboard IPO is closing today AND
+     Final Adjusted Score >= 70/100 (with clear expected listing gain % range displayed).
+4. NSE Official Live Open IPOs (`/api/ipo-current-issue`) + Zero-Delay Bid Book (`/api/ipo-detail`)
+   + Admin NSE Block Alert (1h cooldown) + Tavily Deep Web RHP/GMP/Anchor/Peer Forensics.
 """
 
 from __future__ import annotations
@@ -47,7 +42,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 IPO_CACHE_FILE = os.getenv("IPO_CACHE_FILE", "ipo_cache.json")
 IPO_BROADCAST_LOG = os.getenv("IPO_BROADCAST_LOG", "ipo_broadcast_log.json")
-CACHE_VERSION = "v4.2"
+CACHE_VERSION = "v4.3"
 CACHE_TTL_SECONDS = 5 * 3600  # 5 hours
 NSE_BLOCK_ALERT_COOLDOWN_SEC = 3600  # Max 1 Admin NSE block alert per hour
 TELEGRAM_SAFE_LIMIT = 3850
@@ -63,7 +58,7 @@ SEBI_DISCLAIMER = (
 )
 
 # ---------------------------------------------------------------------------
-# Exact Verbatim User Setup v2.0 Prompt + Strict Forensic Calibration (v4.2)
+# Exact Verbatim User Setup v2.0 Prompt + Strict Forensic Calibration (v4.3)
 # ---------------------------------------------------------------------------
 EXACT_USER_IPO_V2_PROMPT = """Act as an elite Institutional IPO Analyst and Quantitative Strategist specializing in the Indian Stock Market (NSE/BSE).
 
@@ -88,6 +83,7 @@ STRICT ANTI-HALLUCINATION & BRUTAL SCORING CALIBRATION RULES:
   * If FY26 Operating Cash Flow (CFO) is negative OR Debt/Equity > 1.5x OR RHP audit/bank-statement mismatches exist, Pillar 7 MUST be <= 3/10.
   * If Nifty/SmallCap is falling AND recent low-QIB IPOs slipped below issue price (Twin Pattern), Pillar 8 MUST be <= 2/5.
   * Final Score < 55 = STRICT AVOID. Do NOT give APPLY when QIB < 2x and GMP < 5%!
+- CLEAR LISTING GAIN % RULE: Always state an explicit, realistic expected listing gain % range (e.g., `+5% to +10%`, `+12% to +18%`, or `-5% to +2%`) and ₹ range clearly under Dual Prediction.
 - LANGUAGE RULE: Write in sharp, brutally honest Indian **Hinglish** (Hindi + English ONLY — never use non-Hindi words like "Jangan", use "Mat apply karo" / "Bilkul avoid karo").
 - NEVER write vague textbook fluff ("decent institutional participation", "moderate range", "healthy traction").
 - If the IPO is **ALREADY LISTED**, use the verified Live CMP and give Issue vs Listing vs Live CMP + **Target Price 1, Target Price 2 & Strict Stop-Loss (₹)** + Deep Peer P/E & Cash Flow forensic breakdown.
@@ -163,7 +159,7 @@ Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Po
 • *Final Verdict:* **STRONG APPLY (Listing + Hold) / APPLY (Listing Gain Only) / LISTING-DAY SECONDARY MARKET WATCH / RISKY (High-Risk Traders Only) / STRICT AVOID** — Crisp Indian Hinglish action plan + exact ₹ exit/target zone & strict ₹ Stop-Loss
 
 📈 *Dual Prediction:*
-• *Listing Day Pop Probability:* High / Medium / Flat / Negative (exact % range & ₹ range)
+• *Expected Listing Gain:* High / Medium / Flat / Negative (exact % range e.g. +8% to +14% & ₹ range)
 • *Post-Listing 4–5 Day & 1-Month Momentum:* High / Medium / Low (State if Groww/Lenskart flat-open + institutional accumulation candidate)
 
 🚩 *Red Flags & Hidden Traps:*
@@ -185,7 +181,7 @@ Evaluate this IPO strictly on the following 8 Institutional Pillars (Base 100 Po
 
 
 # ---------------------------------------------------------------------------
-# IPO Analyzer Engine (v4.2 — NSE Live IPO API + Tavily Deep Web + Admin Block Alert)
+# IPO Analyzer Engine (v4.3 — NSE Live IPO API + Tavily Deep Web + Admin-First Flow)
 # ---------------------------------------------------------------------------
 class IPOAnalyzer:
     NSE_BASE = "https://www.nseindia.com"
@@ -279,7 +275,7 @@ class IPOAnalyzer:
         return hashlib.md5(clean.encode("utf-8")).hexdigest()[:10]
 
     def _notify_nse_block(self, path: str, reason: str) -> None:
-        """Alerts Admin Telegram if NSE blocks or errors on IPO endpoints (max 1 alert/hour)."""
+        """Alerts Admin Telegram if NSE blocks or errors on live IPO endpoints (max 1 alert/hour)."""
         now = time.time()
         with self.lock:
             if now - self._last_nse_alert_ts < NSE_BLOCK_ALERT_COOLDOWN_SEC:
@@ -345,7 +341,7 @@ class IPOAnalyzer:
         return None
 
     def _get_nse_ipo_directory(self) -> List[Dict[str, str]]:
-        """Caches current + upcoming + past NSE IPO symbols for exact `/api/ipo-detail` lookup."""
+        """Caches verified live NSE current + upcoming IPO endpoints (dead /api/ipo-past-issues removed)."""
         ts, rows = self._nse_dir_cache
         if rows and (time.time() - ts) < 900:
             return rows
@@ -355,7 +351,6 @@ class IPOAnalyzer:
         for ep in (
             "/api/ipo-current-issue",
             "/api/all-upcoming-issues?category=ipo",
-            "/api/ipo-past-issues",
         ):
             data = self._nse_get_json(ep, timeout=5.0)
             items = data if isinstance(data, list) else (data.get("data", []) if isinstance(data, dict) else [])
@@ -405,10 +400,7 @@ class IPOAnalyzer:
         return "", "EQ", {}
 
     def _fetch_nse_live_subscription(self, ipo_name: str, known_symbol: str = "", known_series: str = "EQ") -> str:
-        """
-        Pulls ZERO-DELAY official NSE bid book (`/api/ipo-detail?symbol=...&series=...`).
-        Returns formatted institutional subscription block if found on NSE, else "".
-        """
+        """Pulls ZERO-DELAY official NSE bid book (`/api/ipo-detail?symbol=...&series=...`)."""
         sym, series, meta_row = self._resolve_nse_ipo_symbol(ipo_name, known_symbol, known_series)
         if not sym:
             return ""
@@ -500,13 +492,6 @@ class IPOAnalyzer:
             return "", 0
 
     def _fetch_tavily_deep_dossier(self, ipo_name: str) -> Tuple[str, int]:
-        """
-        4 Parallel Tavily Deep Searches (total 6 credits = ~165 free full IPO reports/month):
-        1. Final Day-3 Subscription (QIB/bNII/sNII/Retail) + Anchor Book (₹ Cr, Domestic MFs) [advanced = 2 cr]
-        2. Live GMP, Peak GMP, 5-day trend, Issue Price/Size/Dates [basic = 1 cr]
-        3. RHP 3-Year Financials (Revenue/PAT/CFO/D-E/Receivables/Audit notes) & Peer P/E [advanced = 2 cr]
-        4. Recent Indian IPO listings this week (Twin Pattern check) [basic = 1 cr]
-        """
         base = re.sub(r"\bipo\b", "", ipo_name, flags=re.I).strip() or ipo_name.strip()
         tasks = [
             (
@@ -703,17 +688,16 @@ class IPOAnalyzer:
 
         raise RuntimeError("Gemini scoring failed on all keys/models: " + " | ".join(errors[:2]))
 
-    # ----- Live Open IPO Discovery (1. NSE Official API -> 2. Fallback RSS ONLY on NSE error) -----
-    def get_live_open_ipos(self, force_refresh: bool = False) -> List[Dict[str, str]]:
+    # ----- Live Open IPO Discovery (Mainboard-Only for Auto-Broadcast; NSE Primary) -----
+    def get_live_open_ipos(self, force_refresh: bool = False, mainboard_only: bool = False) -> List[Dict[str, str]]:
         now_ist = datetime.now(IST)
         today_ist = now_ist.date()
-        # Cache key auto-invalidates on date change OR crossing 5:00 PM IST bidding close
         bucket_key = f"{today_ist.isoformat()}_{'post5' if now_ist.hour >= 17 else 'pre5'}"
         ts, cached_bucket, cached_items = self._live_list_cache
         if not force_refresh and cached_bucket == bucket_key and (time.time() - ts) < 600:
-            return cached_items
+            return [x for x in cached_items if (not mainboard_only or x.get("series") == "EQ")]
 
-        # 1. PRIMARY: Official NSE `/api/ipo-current-issue` (Zero Stale Buttons!)
+        # 1. PRIMARY: Official NSE `/api/ipo-current-issue`
         nse_data = self._nse_get_json("/api/ipo-current-issue", timeout=5.0)
         if isinstance(nse_data, list):
             found: List[Dict[str, str]] = []
@@ -721,7 +705,8 @@ class IPOAnalyzer:
                 if not isinstance(row, dict):
                     continue
                 series = str(row.get("series") or "EQ").strip().upper()
-                if series not in ("EQ", "SME", ""):
+                if series not in ("EQ", ""):
+                    # Skip SME from live buttons & auto-broadcast per user SME exclusion rule
                     continue
                 status = str(row.get("status") or "").strip().lower()
                 if status and status not in ("active", "open", "upcoming"):
@@ -742,11 +727,10 @@ class IPOAnalyzer:
                     stage = "OPEN"
                     close_str = today_ist.strftime("%Y-%m-%d")
 
-                label_name = f"{cname} [SME]" if series == "SME" else cname
                 found.append({
-                    "name": label_name,
+                    "name": cname,
                     "symbol": sym,
-                    "series": series or "EQ",
+                    "series": "EQ",
                     "stage": stage,
                     "close_date": close_str,
                 })
@@ -773,7 +757,7 @@ class IPOAnalyzer:
                 if re.search(
                     r"allotment|listed|debut|listing\s+today|closed\s+on|closes\s+with|"
                     r"subscription\s+ends|bidding\s+ends|subscribed\s+[\d.]+x\s+on\s+final\s+day|"
-                    r"gmp\s+before\s+listing|ahead\s+of\s+listing",
+                    r"gmp\s+before\s+listing|ahead\s+of\s+listing|\bsme\b|nse\s+emerge",
                     title,
                     re.I,
                 ):
@@ -823,7 +807,7 @@ class IPOAnalyzer:
     # ----- Telegram Main Menu: "🎯 IPO Radar" -----
     def build_ipo_radar_menu(self, user_id: int) -> Tuple[str, Dict[str, Any]]:
         self.awaiting_ipo_input[user_id] = time.time()
-        live_ipos = self.get_live_open_ipos()
+        live_ipos = self.get_live_open_ipos(mainboard_only=True)
 
         buttons: List[List[Dict[str, str]]] = []
         for ipo in live_ipos:
@@ -844,16 +828,16 @@ class IPOAnalyzer:
             ])
 
         text = (
-            "🎯 *IPO RADAR — Institutional Forensic Scanner (v4.2)*\n\n"
+            "🎯 *IPO RADAR — Institutional Forensic Scanner (v4.3)*\n\n"
             "Aapko kis IPO ke bare mein jankari chahiye? Seedha *IPO ka naam likh kar bhej dijiye* "
             "(Open, Pre-Listing, Listing-Day, ya purana Listed IPO — sab chalega).\n\n"
             "• *Open / Pre-Listing IPO:* NSE Live Bid Book + Tavily Deep Web 8-Pillar Scorecard (/100) + Studds Trap Check\n"
             "• *Already Listed IPO:* Live CMP vs Listing + Peer P/E + Target Price & SL"
         )
         if live_ipos:
-            text += "\n\n👇 Ya neeche se NSE Live Open IPO select karein:"
+            text += "\n\n👇 Ya neeche se NSE Live Mainboard IPO select karein:"
         else:
-            text += "\n\n📌 _NSE par abhi koi IPO bidding ke liye open nahi hai — upar kisi bhi IPO ka naam likh kar scan karein._"
+            text += "\n\n📌 _NSE par abhi koi Mainboard IPO bidding ke liye open nahi hai — upar kisi bhi IPO ka naam likh kar scan karein._"
 
         reply_markup = {"inline_keyboard": buttons} if buttons else {}
         return text, reply_markup
@@ -867,7 +851,6 @@ class IPOAnalyzer:
 
     @staticmethod
     def _sanitize_output(text: str) -> str:
-        """Removes stray template tokens (<X>x) or accidental non-Hinglish words."""
         text = re.sub(r"\(bNII\s*<[^>]+>x,\s*sNII\s*<[^>]+>x\)", "(bNII/sNII split N/A)", text, flags=re.I)
         text = re.sub(r"<[A-Za-z0-9_+%-]+>x?", "N/A", text)
         text = re.sub(r"\bJangan\b", "Bilkul mat", text, flags=re.I)
@@ -903,7 +886,6 @@ class IPOAnalyzer:
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M IST")
         clean_name = re.sub(r"\s*\[SME\]\s*$", "", ipo_name, flags=re.I).strip()
 
-        # PASS 1: Parallel NSE Live Bid Book + 4 Tavily Deep Searches + Live Yahoo Indices + Live CMP
         dossier_parts: List[str] = []
         tavily_sources = 0
         nse_live_verified = False
@@ -939,7 +921,6 @@ class IPOAnalyzer:
 
         verified_dossier = "\n\n".join(dossier_parts)
 
-        # PASS 2: 1 Single Clean Gemini Scoring Call (Exact Setup v2.0 + Brutal Calibration)
         final_prompt = EXACT_USER_IPO_V2_PROMPT.format(
             ipo_name=clean_name,
             now_ist=now_ist,
@@ -1090,7 +1071,7 @@ class IPOAnalyzer:
             raw_err = result_holder["error"]
             logger.error("IPO Radar failed for %s: %s", ipo_name, raw_err)
             if self.admin_notify:
-                self.admin_notify(f"⚠️ *IPO Radar v4.2 Admin Error ({ipo_name}):*\n`{raw_err[:380]}`")
+                self.admin_notify(f"⚠️ *IPO Radar v4.3 Admin Error ({ipo_name}):*\n`{raw_err[:380]}`")
             err_msg = f"⚠️ *{ipo_name}* ka verified live data fetch nahi ho paya. Kripya thodi der baad try karein."
             if loader_id:
                 edit_msg_fn(chat_id, loader_id, err_msg, None)
@@ -1168,18 +1149,18 @@ class IPOAnalyzer:
 
         return False
 
-    # ----- Day-3 2:30 PM IST Auto-Broadcast (>= 70/100 ONLY) -----
+    # ----- Day-3 2:30 PM IST Mainboard-Only Admin-First Auto-Broadcast (Score >= 70) -----
     def run_230pm_day3_autobroadcast(self) -> None:
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
-        live_ipos = self.get_live_open_ipos(force_refresh=True)
+        live_ipos = self.get_live_open_ipos(force_refresh=True, mainboard_only=True)
         closing_today = [
             ipo for ipo in live_ipos
-            if ipo["stage"] == "CLOSING_TODAY" or ipo.get("close_date") == today_str
+            if ipo["stage"] == "CLOSING_TODAY" and ipo.get("series", "EQ") == "EQ"
         ]
 
+        # Zero daily empty spam when no Mainboard IPO is closing today
         if not closing_today:
-            if self.admin_notify:
-                self.admin_notify(f"ℹ️ *IPO 2:30 PM Check ({today_str}):* Aaj koi Mainboard IPO close nahi ho raha.")
+            logger.info("IPO 2:30 PM Check (%s): 0 Mainboard IPOs closing today — silent.", today_str)
             return
 
         for ipo in closing_today:
@@ -1187,6 +1168,13 @@ class IPOAnalyzer:
             log_key = f"{today_str}_{self._ipo_key(name)}"
             if log_key in self.broadcast_log:
                 continue
+
+            # Step 1 (Admin Only): Notify Admin that closing-day analysis has started
+            if self.admin_notify:
+                self.admin_notify(
+                    f"🔔 *IPO 2:30 PM Admin Alert:* Aaj *{name}* (Mainboard IPO) close ho raha hai — "
+                    f"deep institutional analysis chal raha hai..."
+                )
 
             try:
                 record = self.analyze_ipo(
@@ -1196,19 +1184,26 @@ class IPOAnalyzer:
                     known_series=ipo.get("series", "EQ"),
                 )
                 score = record.get("score", 0)
+                text, markup = self.format_page_payload(record, page=1)
+
+                # Step 2 (Admin Only): Always deliver full report to Admin first
+                if self.admin_notify:
+                    status_tag = (
+                        f"✅ Score {score}/100 (≥ 70) — Public broadcast bheja ja raha hai."
+                        if score >= 70
+                        else f"🔇 Score {score}/100 (< 70) — Public ko NAHI bheja (Admin Only)."
+                    )
+                    self.admin_notify(f"📋 *ADMIN IPO REPORT — {name}*\n{status_tag}\n\n{text}")
+
+                # Step 3 (Public Broadcast): ONLY if Score >= 70/100 on Closing Day
                 if score >= 70:
-                    text, markup = self.format_page_payload(record, page=1)
                     header = "🚨 *LAST-DAY 2:30 PM HIGH-CONVICTION IPO ALERT (SCORE 70+)* 🚨\n\n"
                     if self.broadcast:
                         self.broadcast(header + text, markup)
                     self.broadcast_log[log_key] = f"BROADCAST_SENT ({score}/100)"
                 else:
-                    self.broadcast_log[log_key] = f"SILENT_LOW_SCORE ({score}/100)"
-                    if self.admin_notify:
-                        self.admin_notify(
-                            f"🔇 *IPO 2:30 PM Admin Log:* `{name}` scored *{score}/100* (< 70) — "
-                            f"Public broadcast skipped."
-                        )
+                    self.broadcast_log[log_key] = f"ADMIN_ONLY_LOW_SCORE ({score}/100)"
+
                 self._save_json(IPO_BROADCAST_LOG, self.broadcast_log)
             except Exception as exc:
                 logger.error("2:30 PM IPO check failed for %s: %s", name, exc)
