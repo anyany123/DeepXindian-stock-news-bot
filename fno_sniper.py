@@ -3060,3 +3060,32 @@ class FnOSniper:
     def run_410pm_admin_brain(self) -> None:
         report = self.brain.run_daily_410pm_learning()
         self.admin_notify_fn(report)
+
+
+# ---------------------------------------------------------------------------
+# Modular Bot Auditor Auto-Loader & Manual /sectors Positional-Arg Guard
+# ---------------------------------------------------------------------------
+_ORIG_SNIPER_INIT = FnOSniper.__init__
+
+
+def _sniper_init_with_auditor(self: FnOSniper, *args: Any, **kwargs: Any) -> None:
+    _ORIG_SNIPER_INIT(self, *args, **kwargs)
+    self.auditor = None
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None and hasattr(main_mod, "run_sector_wave_radar_scan"):
+        cur_sw = main_mod.run_sector_wave_radar_scan
+        if not getattr(cur_sw, "_manual_pos_guard", False):
+            def _sw_pos_guard(*sw_args: Any, **sw_kwargs: Any) -> Any:
+                if len(sw_args) >= 4 and "force_report_chat_id" not in sw_kwargs:
+                    return cur_sw(*sw_args[:3], force_report_chat_id=sw_args[3], **sw_kwargs)
+                return cur_sw(*sw_args, **sw_kwargs)
+            _sw_pos_guard._manual_pos_guard = True  # type: ignore[attr-defined]
+            main_mod.run_sector_wave_radar_scan = _sw_pos_guard
+    try:
+        import bot_auditor  # type: ignore
+        self.auditor = bot_auditor.attach(self)
+    except Exception as exc:
+        logger.debug("Optional bot_auditor not loaded: %s", exc)
+
+
+FnOSniper.__init__ = _sniper_init_with_auditor  # type: ignore[method-assign]
